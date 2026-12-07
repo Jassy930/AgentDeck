@@ -49,6 +49,8 @@ gpui::actions!(shell, [NewSession]);
 
 /// Herdr 终端列表的轮询间隔，从上一次返回后开始计时。
 const TERMINAL_POLL: Duration = Duration::from_secs(3);
+/// 没人看终端（Herdr tab 未选中、主区不是终端页）时的轮询间隔：只用来发现有没有 hc 终端。
+const TERMINAL_POLL_IDLE: Duration = Duration::from_secs(30);
 /// 取列表失败后的等待：每次请求在连接断开时都会重连（远端即重开 ssh），掉线机器不能按 3 秒重试。
 const TERMINAL_POLL_BACKOFF: Duration = Duration::from_secs(30);
 /// 结构化视图在终端工作中时每隔几次轮询重读一次历史。
@@ -638,6 +640,13 @@ impl FrameStats {
     }
 }
 
+/// 侧栏会话列表上方的 tab；没有 hc 终端时不显示 tab 栏，只有会话。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidebarTab {
+    Sessions,
+    Herdr,
+}
+
 /// 侧栏列表的一行：日期分组标题，或指向 `Shell::sessions` 的会话。
 pub(crate) enum SidebarRow {
     Header(&'static str),
@@ -815,6 +824,12 @@ pub struct Shell {
     reopen: Option<SessionKey>,
     /// 终端视图同时只读一次，慢的 hc 不会堆积请求。
     terminal_reading: bool,
+    /// 用户选的 tab；没有 hc 终端时实际显示会话，见 `active_tab`。
+    sidebar_tab: SidebarTab,
+    /// 搜索框占位文字对应的 tab；占位只能在有 window 时改，渲染时对账。
+    search_placeholder_tab: SidebarTab,
+    /// 切到 Herdr tab 时加一，各机器轮询看到后立即取一次，不等慢速间隔。
+    terminal_wake: u64,
 }
 
 impl Shell {
@@ -910,6 +925,9 @@ impl Shell {
             update: update::Status::Idle,
             reopen: None,
             terminal_reading: false,
+            sidebar_tab: SidebarTab::Sessions,
+            search_placeholder_tab: SidebarTab::Sessions,
+            terminal_wake: 0,
         };
         if connect_daemon {
             shell.add_machine(None, cx);
@@ -1731,41 +1749,93 @@ impl Shell {
         .detach();
     }
 
-    /// 每台机器一个轮询：上一次返回后等 `TERMINAL_POLL` 再取终端列表；只对协议一致的
+    /// 每台机器一个轮询：有人看终端（Herdr tab 或终端页）时每 `TERMINAL_POLL` 取一次，否则每
+    /// `TERMINAL_POLL_IDLE` 取一次，只为发现 hc 终端、决定显不显示 tab 栏。只对协议一致的
     /// daemon 发，旧 daemon 不认识这条命令，只会等到超时并断开连接。
     /// ponytail: 轮询而非 hc `events.subscribe`；需要更快的状态时再改成 daemon 推送。
     fn poll_terminals(&mut self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut tick = 0u64;
+            let mut last: Option<Instant> = None;
+            let mut failed = false;
+            let mut seen_wake = 0;
             loop {
-                let Ok(Some((ready, client))) = this.update(cx, |shell, _| {
-                    shell
-                        .machine(id)
-                        .map(|machine| (machine.supports_interaction(), machine.client.clone()))
+                let Ok(Some((ready, client, watched, wake))) = this.update(cx, |shell, _| {
+                    shell.machine(id).map(|machine| {
+                        (
+                            machine.supports_interaction(),
+                            machine.client.clone(),
+                            shell.terminals_watched(&machine.host),
+                            shell.terminal_wake,
+                        )
+                    })
                 }) else {
                     break;
                 };
-                let mut delay = TERMINAL_POLL;
-                if ready {
+                let interval = if failed {
+                    TERMINAL_POLL_BACKOFF
+                } else if watched {
+                    TERMINAL_POLL
+                } else {
+                    TERMINAL_POLL_IDLE
+                };
+                let due = last.is_none_or(|last| last.elapsed() >= interval)
+                    || (wake != seen_wake && !failed);
+                if ready && due {
+                    seen_wake = wake;
+                    last = Some(Instant::now());
                     let listed = cx
                         .background_executor()
                         .spawn(async move { client.terminal_list() })
                         .await;
-                    if listed.is_err() {
-                        delay = TERMINAL_POLL_BACKOFF;
-                    }
+                    failed = listed.is_err();
                     if this
                         .update(cx, |shell, cx| shell.apply_terminals(id, listed, tick, cx))
                         .is_err()
                     {
                         break;
                     }
+                    tick += 1;
                 }
-                tick += 1;
-                cx.background_executor().timer(delay).await;
+                // 每秒醒一次只做判断，不发请求。
+                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         })
         .detach();
+    }
+
+    /// 这台机器的终端有人在看：Herdr tab 选中，或主区开着它的终端页。
+    fn terminals_watched(&self, host: &Host) -> bool {
+        self.active_tab() == SidebarTab::Herdr
+            || matches!(&self.stage, Stage::Terminal { host: open, .. } if open == host)
+    }
+
+    /// 有 hc 终端才显示 tab 栏。
+    pub(crate) fn has_terminals(&self) -> bool {
+        self.machines
+            .iter()
+            .any(|machine| !machine.terminals.is_empty())
+    }
+
+    /// 实际显示的 tab：没有 hc 终端时 tab 栏隐藏，只显示会话。
+    pub(crate) fn active_tab(&self) -> SidebarTab {
+        if self.has_terminals() {
+            self.sidebar_tab
+        } else {
+            SidebarTab::Sessions
+        }
+    }
+
+    pub fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.sidebar_tab == tab {
+            return;
+        }
+        self.sidebar_tab = tab;
+        if tab == SidebarTab::Herdr {
+            self.terminal_wake += 1;
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
     }
 
     fn apply_terminals(
@@ -2230,40 +2300,41 @@ impl Shell {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         let (today, current_year, ..) = local_time(now).unwrap_or_default();
-        // Herdr 分组在最前：正在跑的终端比历史更常看。
-        let mut rows: Vec<SidebarRow> = self
-            .machines
-            .iter()
-            .enumerate()
-            .flat_map(|(machine_index, machine)| {
-                machine
-                    .terminals
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, terminal)| {
-                        herdr::matches(terminal, &query)
-                            && self.agent_filter.as_ref().is_none_or(|(host, kind)| {
-                                machine.host == *host && terminal.agent_kind == Some(*kind)
-                            })
-                    })
-                    .map(move |(index, _)| SidebarRow::Terminal {
-                        machine: machine_index,
-                        index,
-                    })
-            })
-            .collect();
-        if !rows.is_empty() {
-            rows.insert(0, SidebarRow::Header("Herdr"));
-        }
-        rows.extend(sidebar_rows(
-            self.sessions
+        // 搜索只过滤当前 tab。
+        let rows = match self.active_tab() {
+            SidebarTab::Herdr => self
+                .machines
                 .iter()
                 .enumerate()
-                .filter(|(_, session)| session_matches(session, &query, self.agent_filter.as_ref()))
-                .map(|(index, session)| (index, local_time(session.item.last_active_ms))),
-            today,
-            current_year,
-        ));
+                .flat_map(|(machine_index, machine)| {
+                    machine
+                        .terminals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, terminal)| {
+                            herdr::matches(terminal, &query)
+                                && self.agent_filter.as_ref().is_none_or(|(host, kind)| {
+                                    machine.host == *host && terminal.agent_kind == Some(*kind)
+                                })
+                        })
+                        .map(move |(index, _)| SidebarRow::Terminal {
+                            machine: machine_index,
+                            index,
+                        })
+                })
+                .collect(),
+            SidebarTab::Sessions => sidebar_rows(
+                self.sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, session)| {
+                        session_matches(session, &query, self.agent_filter.as_ref())
+                    })
+                    .map(|(index, session)| (index, local_time(session.item.last_active_ms))),
+                today,
+                current_year,
+            ),
+        };
         self.rows = rows;
         let cursor = self.sidebar_cursor.clone();
         if cursor.is_some_and(|cursor| {
@@ -4003,6 +4074,20 @@ impl Render for Shell {
                 .into_any_element(),
         };
         let selected = self.stage.key();
+        let tab = self.active_tab();
+        if self.search_placeholder_tab != tab {
+            self.search_placeholder_tab = tab;
+            self.search.update(cx, |search, cx| {
+                search.set_placeholder(
+                    match tab {
+                        SidebarTab::Sessions => "搜索会话",
+                        SidebarTab::Herdr => "搜索终端",
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
         // 窗口缩窄后侧栏跟着让出主区的最小宽度。
         self.sidebar_width = sidebar::clamp_width(self.sidebar_width, window.viewport_size().width);
 
