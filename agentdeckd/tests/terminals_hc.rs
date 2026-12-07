@@ -29,6 +29,7 @@ impl TempCore {
             .env_remove("HC_TERMINAL_ID")
             .env_remove("HC_SCOPE")
             .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_SOCKET")
             .env("HC_SESSION", &self.session);
         for (key, sub) in [
             ("XDG_RUNTIME_DIR", "run"),

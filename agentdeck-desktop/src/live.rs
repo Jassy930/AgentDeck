@@ -685,7 +685,8 @@ impl LiveSession {
         if self.action().is_some() {
             Some(Activity::AwaitingUser)
         } else {
-            self.running.is_some().then_some(Activity::Working)
+            // 本地发送还在等回执（外部轮已先结束）也算在忙：输入框此时不能再发。
+            (self.running.is_some() || self.pending.is_some()).then_some(Activity::Working)
         }
     }
 

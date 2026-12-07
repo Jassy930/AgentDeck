@@ -141,7 +141,8 @@ fn configured_core(config: &Path, home: &Path) -> Option<PathBuf> {
 /// 还占着输出时，已经打印出来的 PATH 照样能用。
 #[cfg(unix)]
 fn login_path(shell: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<String> {
-    let script = format!("echo {PATH_MARKER}; printenv PATH");
+    // 先补一个换行：rc 的输出若没以换行结尾，标记仍独占一行。
+    let script = format!("echo; echo {PATH_MARKER}; printenv PATH");
     let (_, out) = run(new(shell.as_os_str()).arg("-lc").arg(script))?;
     let mut lines = complete_lines(&out).skip_while(|line| *line != PATH_MARKER);
     lines.next()?;

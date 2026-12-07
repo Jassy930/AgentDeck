@@ -149,6 +149,7 @@ impl TempCore {
             .env_remove("HC_TERMINAL_ID")
             .env_remove("HC_SCOPE")
             .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_SOCKET")
             .env_remove("AGENTDECK_HC_BRIDGE")
             .env("HC_SESSION", &self.session);
         for (key, sub) in [
@@ -530,7 +531,7 @@ fn session_joins_hc_network_and_exchanges_messages() {
 
     // 4 + 3b：CC 带注入的 HC_TERMINAL_ID 起子终端 → parent 是代理；子终端退出的
     // note 作为 origin=notice 的用户轮投递回会话。CC 里的 `hc` 必须是 daemon 私有目录里
-    // 指向选中程序的链接（复审 #3），不是则不执行、输出为空。
+    // 固定 `hc` 启动脚本（复审 #3、复审三 #2），不是则不执行、输出为空。
     core.run(&[
         "send",
         &proxy,
@@ -1142,65 +1143,65 @@ fn fake_hc_core_discovery_and_minimum_version() {
     assert_eq!(daemon.close(), 0);
 }
 
-/// 复审三 #2：同一 daemon 的两个会话各自用当时握手过的 hc 入口回信——Herdr 配置从 A
-/// 改成 B 后开的会话用 B，之前的会话仍用 A；入口是按自身位置找配套程序的脚本。
-#[test]
-fn fake_hc_sessions_keep_their_own_hc_entry() {
+/// 在 fake hc 前加一行“经由哪个入口”的标记，存成一个独立的可执行文件。
+fn marked_hc(path: &Path, mark: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let (hc, _) = FakeHc::new("ab", "hc", false);
-    let entry = |tag: &str| {
-        let dir = hc.dir.join(format!("entry-{tag}"));
-        std::fs::create_dir_all(dir.join("lib")).unwrap();
-        std::fs::write(dir.join("lib/core"), FAKE_HC).unwrap();
-        let script = dir.join("hc-entry");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho via-{tag} >> \"$FAKE_HC_DIR/calls.log\"\nexec \"$(dirname \"$0\")/lib/core\" \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        for file in [dir.join("lib/core"), script.clone()] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        script
-    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = FAKE_HC.replacen(
+        "#!/bin/sh\n",
+        &format!("#!/bin/sh\necho via-{mark} >> \"$FAKE_HC_DIR/calls.log\"\n"),
+        1,
+    );
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn configure_core(hc: &FakeHc, core: &Path) {
     let settings = hc.dir.join("config/herdr-app");
     std::fs::create_dir_all(&settings).unwrap();
-    let configure = |core: &Path| {
-        std::fs::write(
-            settings.join("settings.json"),
-            json!({"core": core}).to_string(),
-        )
-        .unwrap();
-    };
-    let reply = |daemon: &mut Daemon, session: &str, turn: &str, text: &str| {
-        daemon.send(json!({
-            "command": "turnStart", "sessionId": session, "turnId": turn,
-            "prompt": format!("RUN hc send t9 {text} && echo sent"),
-        }));
-        let ran = daemon.expect("RUN output", |e| {
-            e["turnId"] == turn && e["item"]["kind"] == "assistantMessage"
-        });
-        assert_eq!(ran["item"]["text"], "ran: sent", "{}", hc.calls());
-    };
-    configure(&entry("a"));
+    std::fs::write(
+        settings.join("settings.json"),
+        json!({"core": core}).to_string(),
+    )
+    .unwrap();
+}
+
+/// CC 里执行 `hc send t9 <text>`，返回前断言成功。
+fn cc_reply(daemon: &mut Daemon, hc: &FakeHc, session: &str, turn: &str, text: &str) {
+    daemon.send(json!({
+        "command": "turnStart", "sessionId": session, "turnId": turn,
+        "prompt": format!("RUN hc send t9 {text} && echo sent"),
+    }));
+    let ran = daemon.expect("RUN output", |e| {
+        e["turnId"] == turn && e["item"]["kind"] == "assistantMessage"
+    });
+    assert_eq!(ran["item"]["text"], "ran: sent", "{}", hc.calls());
+}
+
+/// 复审三 #2：同一 daemon 的两个会话各自用当时握手过的 hc 入口回信——Herdr 配置从 A
+/// 改成 B 后开的会话用 B，之前的会话仍用 A。
+#[test]
+fn fake_hc_sessions_keep_their_own_hc_entry() {
+    let (hc, _) = FakeHc::new("ab", "hc", false);
+    let (a, b) = (hc.dir.join("a/herdr-core"), hc.dir.join("b/herdr-core"));
+    marked_hc(&a, "a");
+    marked_hc(&b, "b");
+    configure_core(&hc, &a);
     let mut daemon = hc.daemon(&[]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
-    reply(&mut daemon, "s1", "a1", "one");
-    assert!(
-        hc.calls().contains("via-a\nsend t9 one\nsend-from=t1\n"),
-        "{}",
-        hc.calls()
-    );
+    cc_reply(&mut daemon, &hc, "s1", "a1", "one");
     // 改选 B，等 daemon 的发现缓存（30 秒）过期后开第二个会话。
-    configure(&entry("b"));
+    configure_core(&hc, &b);
     std::thread::sleep(Duration::from_secs(31));
     daemon.start_cc_session("s2", &hc.dir.join("work"));
     assert!(hc.alive(2), "{}", hc.calls());
-    reply(&mut daemon, "s1", "a2", "two");
-    reply(&mut daemon, "s2", "b1", "three");
+    cc_reply(&mut daemon, &hc, "s1", "a2", "two");
+    cc_reply(&mut daemon, &hc, "s2", "b1", "three");
     let calls = hc.calls();
+    assert!(
+        calls.contains("via-a\nsend t9 one\nsend-from=t1\n"),
+        "{calls}"
+    );
     assert!(
         calls.contains("via-a\nsend t9 two\nsend-from=t1\n"),
         "{calls}"
@@ -1208,6 +1209,33 @@ fn fake_hc_sessions_keep_their_own_hc_entry() {
     assert!(
         calls.contains("via-b\nsend t9 three\nsend-from=t2\n"),
         "{calls}"
+    );
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 复审三 #2：Herdr 配置的入口是按自身位置（`$(dirname "$0")`）找配套程序的脚本，
+/// CC 里的回信照样走得通。
+#[test]
+fn fake_hc_entry_script_finds_its_own_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hc, _) = FakeHc::new("es", "hc", false);
+    let dir = hc.dir.join("entry");
+    marked_hc(&dir.join("lib/core"), "lib");
+    let script = dir.join("hc-entry");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nexec \"$(dirname \"$0\")/lib/core\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    configure_core(&hc, &script);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    cc_reply(&mut daemon, &hc, "s1", "e1", "one");
+    assert!(
+        hc.calls().contains("via-lib\nsend t9 one\nsend-from=t1\n"),
+        "{}",
+        hc.calls()
     );
     assert_eq!(daemon.close(), 0);
 }
@@ -1273,25 +1301,25 @@ fn fake_hc_discovery_uses_login_shell_path() {
     found_outside_path("d3", true);
 }
 
-/// 登录 shell 打印完 PATH 后挂住，rc 还留下占着 stdout 的后台进程：已打印的 PATH 照样用上，
-/// 会话按期限启动；后台进程还活着时，daemon 不持有它的输出（没有遗留的读取线程和 fd）。
-#[test]
-fn fake_hc_hanging_login_shell_does_not_block_session_start() {
+/// 写一个假登录 shell：先跑 `pre`（模拟 rc），设好 PATH，执行 `-lc` 的命令，再跑 `post`。
+fn login_shell(hc: &FakeHc, path: &str, pre: &str, post: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
-    let (hc, exe) = FakeHc::new("d4", "herdr-core", false);
-    let core = exe.parent().unwrap().display().to_string();
     let shell = hc.dir.join("login-shell");
-    let bg = hc.dir.join("bg.pid");
     std::fs::write(
         &shell,
-        format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nPATH='{core}:/usr/bin:/bin'; export PATH\neval \"$2\"\nexec sleep 30\n",
-            bg.display()
-        ),
+        format!("#!/bin/sh\n{pre}\nPATH='{path}'; export PATH\neval \"$2\"\n{post}\n"),
     )
     .unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let shell = shell.to_string_lossy().into_owned();
+    shell.to_string_lossy().into_owned()
+}
+
+/// 复审三 #4：登录 shell 打印完 PATH 后挂住：已打印的 PATH 照样用上，会话按期限启动。
+#[test]
+fn fake_hc_login_shell_path_printed_before_hang_is_used() {
+    let (hc, exe) = FakeHc::new("d4", "herdr-core", false);
+    let path = format!("{}:/usr/bin:/bin", exe.parent().unwrap().display());
+    let shell = login_shell(&hc, &path, "printf 'no newline'", "exec sleep 30");
     let mut daemon = hc.daemon(&[("SHELL", shell.as_str())]);
     let started = Instant::now();
     daemon.start_cc_session("s1", &hc.dir.join("work"));
@@ -1302,6 +1330,62 @@ fn fake_hc_hanging_login_shell_does_not_block_session_start() {
     );
     assert!(hc.calls().contains("run "), "{}", hc.calls());
     assert!(hc.alive(1));
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 登录 shell 挂住且打印的 PATH 里没有 hc：会话按期限启动、不起代理，发现也走不到主机的 hc
+/// （系统目录候选是夹具的）。
+#[test]
+fn fake_hc_hanging_login_shell_does_not_block_session_start() {
+    let (hc, _) = FakeHc::new("d5", "herdr-core", false);
+    let shell = login_shell(&hc, "/usr/bin:/bin", "", "exec sleep 30");
+    let mut daemon = hc.daemon(&[("SHELL", shell.as_str())]);
+    let started = Instant::now();
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    daemon.send(json!({
+        "command": "turnStart", "sessionId": "s1", "turnId": "t1", "prompt": "RUN echo alive",
+    }));
+    let ran = daemon.expect("RUN output", |e| {
+        e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
+    });
+    assert_eq!(ran["item"]["text"], "ran: alive");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!hc.calls().contains("run "), "{}", hc.calls());
+    assert_eq!(daemon.host_calls(), "", "host hc was probed");
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 复审三 #3 的正向对照：系统目录候选确实由夹具接管——hc 只放在那里时能找到。
+#[test]
+fn fake_hc_discovery_system_dirs_are_fixture_controlled() {
+    let (hc, exe) = FakeHc::new("d6", "herdr-core", false);
+    let dir = exe.parent().unwrap().to_string_lossy().into_owned();
+    let mut daemon = hc.daemon(&[("AGENTDECK_HC_SYSTEM_DIRS", dir.as_str())]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 复审三 #4：rc 留下占着 stdout 的后台进程、shell 自己正常退出：后台进程还活着时，
+/// daemon 不持有它的输出（没有等 EOF 的读取线程和 fd）。hc 经 HC_INSTALL_DIR 找到。
+#[test]
+fn fake_hc_login_shell_background_output_is_not_held() {
+    let (hc, exe) = FakeHc::new("d7", "herdr-core", false);
+    let core = exe.parent().unwrap().to_string_lossy().into_owned();
+    let bg = hc.dir.join("bg.pid");
+    let shell = login_shell(
+        &hc,
+        "/usr/bin:/bin",
+        &format!("sleep 30 &\necho $! > '{}'", bg.display()),
+        "",
+    );
+    let mut daemon = hc.daemon(&[("SHELL", shell.as_str()), ("HC_INSTALL_DIR", core.as_str())]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
     let bg: u32 = std::fs::read_to_string(&bg)
         .unwrap()
         .trim()
