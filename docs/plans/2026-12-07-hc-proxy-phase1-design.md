@@ -23,7 +23,7 @@ CC 子进程环境 HC_TERMINAL_ID=<代理> → 它执行的 hc send / hc run 以
 ```
 
 - **位置（N3）**：编排逻辑全部在 `agentdeckd/src/runtime/hc_bridge.rs`；CC adapter 只多读一次 `proxy_terminal(sessionId)` 注入环境变量。
-- **启用**：`main` 在 tokio runtime 内调用 `HcBridge::start`，找到 `hc`（PATH；桌面启动本机 daemon 时已前置 `~/.local/bin`）且 `AGENTDECK_HC_BRIDGE` 不是 `0` 时才绑定 socket。`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。非 Unix 平台编译为不接入。
+- **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（PATH；桌面启动本机 daemon 时已前置 `~/.local/bin`），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，新会话即可加入。
 - **会话启动**（lifecycle worker，`router.start_session` 之前）：只对 `claude_code` 执行
   `hc run --bg --json --rm --no-parent --no-notify --label agentdeck.session=<id> --cwd <cwd> -- <agentdeckd> bridge --session <id> --socket <path>`，
   去掉 `HC_TERMINAL_ID` / `HC_SCOPE`（代理不冒用 daemon 所在终端的身份，也不当它的子终端），5 秒超时。失败只记诊断，会话照常启动、不注入环境变量。
@@ -78,7 +78,7 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 
 - `live.rs`：收到带 `origin` 的 `UserMessage` 时按它新开一轮并置为运行中（本地没有发起这一轮），后续 item 挂在这一轮下，输入框随运行状态禁用。判别条件是“`origin` 有值”，Codex 对本地输入的回显不受影响。
 - `transcript.rs`：仍是“你”的气泡（turn rail 照常识别），气泡顶部用小号次要色显示来源标记。
-- t115 只读 demo 的 Herdr 分组按 `agentdeck.session` 标签排除代理终端，会话不会在侧栏重复出现。
+- 只读 demo 的 “会话 / Herdr” tab 按 `agentdeck.session` 标签排除代理终端，会话不会在侧栏重复出现。
 
 ## 诊断
 
@@ -95,6 +95,16 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
   3b. 子终端退出 note 作为 `origin.kind=notice` 的用户轮投递。
   4. fake claude 用注入的 `HC_TERMINAL_ID` 执行 `hc run` → 子终端 `parent` 是代理。
   5. daemon EOF → 代理终端从 `hc ls --all` 消失，socket 目录删除。
-  另加：排队投递后 hc `turn` 恰好 +2；`hc read` 能看到摘要。
+  另加：排队投递后 hc `turn` 恰好 +2；`hc read` 能看到摘要；socket 目录 0700、socket 0600。
+- 启动失败不残留 `failed_session_start_leaves_no_proxy_terminal`：CC 未登录导致 `cc-not-authenticated`，已起的代理终端随 detach 退出并被删除（诊断日志有 attach/detach）。
 - 降级 `without_hc_session_runs_unchanged`（不需要 hc，CI 也跑）：PATH 里没有 hc 时会话正常、环境变量不被改写、不建 socket。
 - 未做：真实 vendor 会话探针（7.5 两条，需用户授权，另立事项）。
+
+## 已知限制
+
+- 忙时 `send --wait` 在当前一轮结束时返回（hc 0.1.23 语义，见上）。
+- 裸文本（external）回放历史时丢来源标记。
+- 会话在 router 注册完成前到达、且投递返回 `session-not-found` 的消息会被丢弃（代理终端打印原因）。
+- CC 自行撤销审批（`control_cancel_request`）时，blocked 要到本轮结束才清。
+- daemon 被 SIGKILL 后，临时目录下的 `agentdeck-hc-<pid>` socket 目录残留（代理终端本身会退出）。
+- 只在 macOS 实测；Linux（dt）与 Windows（不接入，只验证可编译）未实测。

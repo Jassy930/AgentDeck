@@ -89,7 +89,7 @@ fn fake_bin(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n  --version) echo '2.1.336 (Claude Code)'; exit 0;;\n  auth) echo '{{\"loggedIn\":true,\"authMethod\":\"oauth_token\",\"apiProvider\":\"firstParty\"}}'; exit 0;;\nesac\n{FAKE_ENV}=1 exec '{}' fake_claude --exact --nocapture --test-threads=1\n",
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo '2.1.336 (Claude Code)'; exit 0;;\n  auth) [ -n \"$AGENTDECK_FAKE_LOGGED_OUT\" ] && exit 1; echo '{{\"loggedIn\":true,\"authMethod\":\"oauth_token\",\"apiProvider\":\"firstParty\"}}'; exit 0;;\nesac\n{FAKE_ENV}=1 exec '{}' fake_claude --exact --nocapture --test-threads=1\n",
         std::env::current_exe().unwrap().display()
     );
     let claude = bin.join("claude");
@@ -326,6 +326,14 @@ fn session_joins_hc_network_and_exchanges_messages() {
         let status = core.get(&proxy)["status"].clone();
         (status["app"] == "agentdeck" && status["state"] == "idle").then_some(())
     });
+    // 本地 IPC 只对本用户开放：目录 0700、socket 0600。
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agentdeck-hc-{daemon_pid}"));
+        let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.clone()), 0o700);
+        assert_eq!(mode(dir.join("bridge.sock")), 0o600);
+    }
 
     // 一个上报过状态的外部 agent，用它的身份发消息才会带信封。
     let ext: Value = serde_json::from_str(&core.run(&[
@@ -345,8 +353,7 @@ fn session_joins_hc_network_and_exchanges_messages() {
         (core.get(&ext)["status"]["app"] == "probe").then_some(())
     });
 
-    // 1. hc send → 带 origin 的投递轮；代理立刻报 working，send 不必白等。
-    let started = Instant::now();
+    // 1. hc send → 带 origin 的投递轮；代理立刻报 working，send 回 started:true（否则约 5 秒后回 false）。
     let out = core
         .hc(Some(&ext))
         .args(["send", "--json", &proxy, "hello one"])
@@ -355,11 +362,6 @@ fn session_joins_hc_network_and_exchanges_messages() {
     assert!(out.status.success(), "{out:?}");
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["started"], true, "{reply}");
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "send took {:?}",
-        started.elapsed()
-    );
     daemon.expect("hc-1 started", turn_started("hc-1"));
     let message = daemon.expect("hc-1 user message", user_message("hc-1"));
     assert_eq!(message["item"]["text"], "hello one", "{message}");
@@ -527,4 +529,52 @@ fn without_hc_session_runs_unchanged() {
     );
     assert_eq!(daemon.close(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 会话没起来（这里是 CC 未登录）：已起的代理终端随 detach 退出并被删除，不残留。
+#[test]
+fn failed_session_start_leaves_no_proxy_terminal() {
+    if !hc_installed() {
+        eprintln!("skip: hc not installed");
+        return;
+    }
+    let core = TempCore::new("hf");
+    let bin = fake_bin(&core.dir);
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut daemon = Daemon::spawn(
+        |command| {
+            core.env(command);
+            command
+                .env("PATH", &path)
+                .env("AGENTDECK_FAKE_LOGGED_OUT", "1");
+        },
+        &core.dir.join("agentdeck"),
+    );
+    daemon.send(json!({
+        "command": "sessionStart",
+        "sessionId": "s-fail",
+        "agentKind": "claude_code",
+        "cwd": core.dir.join("work"),
+        "resumeThreadId": null,
+        "initialTurn": null,
+        "vendorOptions": {"agentKind": "claude_code", "permissionMode": "default"},
+    }));
+    daemon.expect("start error", |e| {
+        e["type"] == "error" && e["error"]["code"] == "cc-not-authenticated"
+    });
+    wait_until("proxy terminal gone", Duration::from_secs(15), || {
+        let all: Value = serde_json::from_str(&core.run(&["ls", "--all", "--json"])).ok()?;
+        all["terminals"].as_array()?.is_empty().then_some(())
+    });
+    assert_eq!(daemon.close(), 0);
+    // 代理确实起过，又随启动失败被回收（不是根本没起）。
+    let log = std::fs::read_to_string(core.dir.join("agentdeck/diagnostic.log")).unwrap();
+    assert!(
+        log.contains("hc_bridge_attach\"") && log.contains("hc_bridge_detach"),
+        "{log}"
+    );
 }

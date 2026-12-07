@@ -20,6 +20,9 @@
 //!
 //! 设计与实测见 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`。
 
+// 非 Unix 平台不接入（`HcBridge::start` 返回 None），IO 部分只在 Unix 上用到。
+#![cfg_attr(not(unix), allow(dead_code, unused_imports, unused_mut))]
+
 use crate::runtime::router::AgentRouter;
 use agentdeck_protocol::{
     ActionKind, AgentItem, AgentItemMeta, AgentItemState, AgentKind, MessageOrigin,
@@ -410,6 +413,8 @@ struct Inner {
     socket: PathBuf,
     router: Arc<AgentRouter>,
     proxies: Mutex<HashMap<SessionId, Proxy>>,
+    /// socket 已绑定。首个需要代理的会话才绑定：hc 可能在 daemon 启动后才装上。
+    listening: Mutex<bool>,
 }
 
 impl Drop for Inner {
@@ -418,55 +423,59 @@ impl Drop for Inner {
     }
 }
 
-/// 一个 daemon 进程一份；`None` 表示不接入 hc（没装、被关闭或非 Unix）。
+/// 一个 daemon 进程一份；`None` 表示不接入 hc（被关闭或非 Unix）。
 #[derive(Clone)]
 pub struct HcBridge {
     inner: Arc<Inner>,
 }
 
 impl HcBridge {
-    /// 找得到 `hc` 且未被 [`DISABLE_ENV`] 关闭时，绑定本地 socket 并开始接受 bridge 回连。
-    /// 必须在 tokio runtime 内调用。
+    /// 未被 [`DISABLE_ENV`] 关闭时返回实例。此时不碰 hc 也不建 socket：每次会话启动时
+    /// 再探测 hc，首次需要时才绑定，所以装完 hc 不必重启 daemon。
     pub fn start(router: Arc<AgentRouter>) -> Option<Self> {
-        if std::env::var_os(DISABLE_ENV).is_some_and(|value| value == "0")
-            || !crate::platform::executable_available("hc")
-        {
+        if cfg!(not(unix)) || std::env::var_os(DISABLE_ENV).is_some_and(|value| value == "0") {
+            // ponytail: Windows 没有 Unix socket 与 raw 模式实现；需要时用 named pipe 补。
             return None;
         }
-        #[cfg(unix)]
-        {
-            match Self::bind(router) {
-                Ok(bridge) => Some(bridge),
+        let dir = std::env::temp_dir().join(format!("agentdeck-hc-{}", std::process::id()));
+        Some(Self {
+            inner: Arc::new(Inner {
+                socket: dir.join("bridge.sock"),
+                dir,
+                router,
+                proxies: Mutex::new(HashMap::new()),
+                listening: Mutex::new(false),
+            }),
+        })
+    }
+
+    /// hc 可用且 socket 已在监听（必要时现在绑定）。
+    fn ready(&self) -> bool {
+        if !crate::platform::executable_available("hc") {
+            return false;
+        }
+        let mut listening = self.inner.listening.lock().unwrap();
+        if !*listening {
+            #[cfg(unix)]
+            match self.bind() {
+                Ok(()) => *listening = true,
                 Err(error) => {
-                    crate::diag::log("hc_bridge_unavailable", &format!("bind socket: {error}"));
-                    None
+                    crate::diag::log("hc_bridge_unavailable", &format!("bind socket: {error}"))
                 }
             }
         }
-        #[cfg(not(unix))]
-        {
-            // ponytail: Windows 没有 Unix socket 与 raw 模式实现；需要时用 named pipe 补。
-            let _ = router;
-            None
-        }
+        *listening
     }
 
     #[cfg(unix)]
-    fn bind(router: Arc<AgentRouter>) -> std::io::Result<Self> {
+    fn bind(&self) -> std::io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("agentdeck-hc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let socket = dir.join("bridge.sock");
-        let listener = tokio::net::UnixListener::bind(&socket)?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-        let inner = Arc::new(Inner {
-            dir,
-            socket,
-            router,
-            proxies: Mutex::new(HashMap::new()),
-        });
-        let weak = Arc::downgrade(&inner);
+        let inner = &self.inner;
+        let _ = std::fs::remove_dir_all(&inner.dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&inner.dir)?;
+        let listener = tokio::net::UnixListener::bind(&inner.socket)?;
+        std::fs::set_permissions(&inner.socket, std::fs::Permissions::from_mode(0o600))?;
+        let weak = Arc::downgrade(inner);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 if weak.strong_count() == 0 {
@@ -475,7 +484,7 @@ impl HcBridge {
                 tokio::spawn(serve(weak.clone(), stream));
             }
         });
-        Ok(Self { inner })
+        Ok(())
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -484,7 +493,7 @@ impl HcBridge {
 
     /// 会话启动前调用：Claude Code 会话起一个代理终端。失败只记诊断，会话照常启动。
     pub async fn attach(&self, start: &SessionStart) {
-        if start.agent_kind != AgentKind::ClaudeCode {
+        if start.agent_kind != AgentKind::ClaudeCode || !self.ready() {
             return;
         }
         match self.spawn_proxy(start).await {
