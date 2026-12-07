@@ -34,17 +34,21 @@ pub async fn hc_executable() -> Option<PathBuf> {
         return found.clone();
     }
     let home = crate::platform::home_dir().unwrap_or_default();
-    let found = tokio::task::spawn_blocking(move || {
+    let probe = tokio::task::spawn_blocking(move || {
         crate::hc_locate::find(&home, &probe_command).map(|found| found.path)
-    })
-    .await
-    .ok()
-    .flatten();
+    });
+    // 兜底：每个探测各有 5 秒上限，整体再限一次，不让发现拖住会话启动。
+    let found = tokio::time::timeout(LOCATE_TIMEOUT, probe)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
     *CACHE.lock().unwrap() = Some((Instant::now(), found.clone()));
     found
 }
 
 const LOCATE_TTL: Duration = Duration::from_secs(30);
+const LOCATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn probe_command(program: &std::ffi::OsStr) -> std::process::Command {
     #[allow(unused_mut)]

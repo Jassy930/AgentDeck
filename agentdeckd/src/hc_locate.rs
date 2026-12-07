@@ -125,7 +125,8 @@ fn configured_core(config: &Path, home: &Path) -> Option<PathBuf> {
     })
 }
 
-/// 跑一条探测命令：stdin 置空、带超时；成功时返回去掉首尾空白的 stdout。
+/// 跑一条探测命令：stdin 置空，退出与读完输出都受同一期限约束（rc 文件留下的后台进程
+/// 可能一直占着 stdout）；成功时返回去掉首尾空白的 stdout。
 fn run(command: &mut Command) -> Option<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -134,7 +135,14 @@ fn run(command: &mut Command) -> Option<String> {
         .spawn()
         .ok()?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    // ponytail: 轮询等待；输出都很短（版本号、PATH），不会塞满管道。
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // ponytail: 读不到 EOF 时这个线程会留到占着管道的进程退出为止；只在超时路径上发生。
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -146,7 +154,8 @@ fn run(command: &mut Command) -> Option<String> {
             }
         }
     };
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let out = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
     status.success().then(|| out.trim().to_owned())
 }
