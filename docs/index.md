@@ -42,6 +42,7 @@
 - `plans/2026-08-17-codex-app-server-lifecycle-adr.md`：决定由 `agentdeckd` 直接持有 session-scoped Codex app-server stdio 子进程，不采用 managed daemon/proxy。
 - `plans/2026-08-17-agentdeckd-minimum-stable-boundary-design.md`：desktop 接入前的 Codex-only M0、生命周期、不变量和验收门禁；代码及验证状态见 `AGENTDECKD_STATUS.md`。
 - `plans/2026-09-21-backend-m0-cli-implementation.md`：累计 streaming、持久 CLI、生产记录/诊断与本地验证证据。
+- `plans/2026-12-07-herdr-core-backend-evaluation.md`：评估后端切到 herdr-core（hc）与多 agent 编排接入方式；结论是不全量替换，推荐让 AgentDeck 会话经代理终端加入 hc 网络（C′），待用户拍板。
 
 ### iOS 前端计划（2026-07-03）
 
