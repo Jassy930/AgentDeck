@@ -640,9 +640,11 @@ case "$1" in
     while [ "$1" != "--" ]; do shift; done; shift
     n=1; while [ -e "$d/t$n" ]; do n=$((n+1)); done
     t="$d/t$n"; mkdir "$t"; mkfifo "$t/in"
+    # 先占住 FIFO（bridge 继承 fd 3）：预塞的粘贴不会因暂时没有打开者而丢掉。
+    exec 3<>"$t/in"
     "$@" 0<>"$t/in" >"$t/out" 2>&1 &
     echo $! > "$t/pid"
-    if [ -n "$FAKE_HC_PRELOAD" ]; then printf '\033[200~%s\033[201~\r' "$FAKE_HC_PRELOAD" 1<>"$t/in"; fi
+    if [ -n "$FAKE_HC_PRELOAD" ]; then printf '\033[200~%s\033[201~\r' "$FAKE_HC_PRELOAD" >&3; fi
     sleep "${FAKE_HC_RUN_DELAY:-0}"
     printf '{"address":"t%s"}\n' "$n"
     exit 0;;
@@ -949,6 +951,10 @@ fn fake_hc_first_message_before_registration_is_delivered() {
         ("FAKE_HC_RUN_DELAY", "0.5"),
     ]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
+    // 消息确实先到了 bridge（收信回执），再看 daemon 是否在登记完成后投递。
+    wait_until("receipt", Duration::from_secs(10), || {
+        hc.screen(1).contains("state=working").then_some(())
+    });
     let message = delivered(&mut daemon, 1);
     assert_eq!(message["item"]["text"], "ECHO early");
     assert!(!hc.screen(1).contains("投递失败"), "{}", hc.screen(1));
