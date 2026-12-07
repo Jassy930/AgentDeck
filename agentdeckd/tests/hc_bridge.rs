@@ -215,6 +215,8 @@ struct Daemon {
 impl Daemon {
     fn spawn(configure: impl FnOnce(&mut Command), data_dir: &Path) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentdeckd"));
+        // 发现规则也看登录 shell 的 PATH 与 HC_INSTALL_DIR：默认不让它们摸到用户真实的 hc。
+        command.env_remove("SHELL").env_remove("HC_INSTALL_DIR");
         configure(&mut command);
         let mut child = command
             .arg("--data-dir")
@@ -636,6 +638,7 @@ case "$1" in
     printf '{"id":1,"jsonrpc":"2.0","result":{"generation":%s,"version":"%s"}}\n' "${FAKE_HC_GEN:-1}" "${FAKE_HC_VERSION:-0.1.23}"
     exit 0;;
   kill) kill "$(cat "$d/$2/pid")" 2>/dev/null; exit 0;;
+  send) printf 'send-from=%s\n' "$HC_TERMINAL_ID" >> "$d/calls.log"; exit 0;;
   run)
     while [ "$1" != "--" ]; do shift; done; shift
     prev=; for a in "$@"; do [ "$prev" = --ticket-file ] && cp "$a" "$d/ticket.seen"; prev=$a; done
@@ -870,7 +873,8 @@ fn fake_hc_external_input_reaches_cc_wrapped() {
     assert_eq!(daemon.close(), 0);
 }
 
-/// 评审 #2：同账户的第二条连接（没有或猜错凭据）不能顶掉已绑定的代理。
+/// 评审 #2：同账户的第二条连接不能顶掉已绑定的代理——没有凭据、猜错凭据，
+/// 以及（凭据文件可读时）带着正确凭据但代理已绑定，都一样被拒。
 #[test]
 fn fake_hc_second_connection_cannot_replace_bound_bridge() {
     use std::io::Read;
@@ -878,41 +882,28 @@ fn fake_hc_second_connection_cannot_replace_bound_bridge() {
     let (hc, _) = FakeHc::new("h2", "hc", true);
     let mut daemon = hc.daemon(&[]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
-    let calls = hc.calls();
-    let socket = calls
+    let socket = hc
+        .calls()
         .split("--socket ")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap()
         .to_string();
-    // argv 里只有凭据文件路径（`hc get` 能看到 argv），握手后文件已删除；路径本身不是凭据。
-    let ticket_stem = calls
-        .split("--ticket-file ")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .map(|path| {
-            assert!(!Path::new(path).exists());
-            Path::new(path)
-                .file_stem()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .unwrap_or_default();
-    let ticket = std::fs::read_to_string(hc.dir.join("ticket.seen")).unwrap();
-    assert!(
-        !ticket.is_empty() && !calls.contains(ticket.trim()),
-        "ticket leaked into argv"
-    );
-    assert_ne!(ticket.trim(), ticket_stem);
-    for ticket in [
-        "",
-        "guess",
-        "0123456789abcdef0123456789abcdef",
-        ticket_stem.as_str(),
-    ] {
+    let mut tickets = vec![
+        String::new(),
+        "guess".into(),
+        "0123456789abcdef0123456789abcdef".into(),
+    ];
+    // 正确凭据：只在 fake hc 截到了凭据文件时才有（修复前没有凭据，这一项自然缺席）。
+    tickets.extend(std::fs::read_to_string(hc.dir.join("ticket.seen")).ok());
+    for ticket in &tickets {
         let mut stream = UnixStream::connect(&socket).unwrap();
-        writeln!(stream, "{}", json!({"hello": "s1", "ticket": ticket})).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"hello": "s1", "ticket": ticket.trim()})
+        )
+        .unwrap();
         writeln!(stream, "{}", json!({"message": "ECHO hijack"})).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -930,6 +921,34 @@ fn fake_hc_second_connection_cannot_replace_bound_bridge() {
     });
     assert!(!daemon.seen.iter().any(|e| e.to_string().contains("hijack")));
     assert!(hc.diag().contains("hc_bridge_rejected"), "{}", hc.diag());
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #2（凭据传递）：argv 里只有凭据文件路径（`hc get` 能看到 argv），文件名不是凭据，
+/// 握手后文件已删除，凭据本身不出现在任何调用参数里。
+#[test]
+fn fake_hc_ticket_stays_out_of_argv() {
+    let (hc, _) = FakeHc::new("h2t", "hc", true);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    let calls = hc.calls();
+    let path = calls
+        .split("--ticket-file ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("ticket file in argv")
+        .to_string();
+    assert!(!Path::new(&path).exists(), "ticket file left behind");
+    let ticket = std::fs::read_to_string(hc.dir.join("ticket.seen")).unwrap();
+    let ticket = ticket.trim();
+    assert!(
+        !ticket.is_empty() && !calls.contains(ticket),
+        "ticket leaked into argv"
+    );
+    assert_ne!(
+        Path::new(&path).file_stem().unwrap().to_string_lossy(),
+        ticket
+    );
     assert_eq!(daemon.close(), 0);
 }
 
@@ -1043,7 +1062,66 @@ fn fake_hc_core_discovery_and_minimum_version() {
     daemon.start_cc_session("s1", &hc.dir.join("work"));
     assert!(hc.calls().contains("run "), "{}", hc.calls());
     assert!(hc.alive(1));
+    // 复审 #3：CC 里按回信提示执行的 `hc` 就是这个只有 herdr-core 文件名的程序，以代理身份发出。
+    daemon.send(json!({
+        "command": "turnStart", "sessionId": "s1", "turnId": "t1",
+        "prompt": "RUN hc send t9 hi && echo sent",
+    }));
+    let ran = daemon.expect("RUN output", |e| {
+        e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
+    });
+    assert_eq!(ran["item"]["text"], "ran: sent");
+    assert!(
+        hc.calls().contains("send t9 hi\nsend-from=t1\n"),
+        "{}",
+        hc.calls()
+    );
     assert_eq!(daemon.close(), 0);
+}
+
+/// 复审 #4：daemon 与机器页同一套发现规则。失效的配置项（没有执行权限）被跳过、改用 PATH 上的；
+/// `HC_INSTALL_DIR` 与登录 shell 的 PATH 也算候选。
+#[test]
+fn fake_hc_discovery_skips_broken_candidates_like_machine_page() {
+    use std::os::unix::fs::PermissionsExt;
+    // 配置指向一份不可执行的 core；PATH 上的 hc 可用。
+    let (hc, _) = FakeHc::new("d1", "hc", true);
+    let broken = hc.dir.join("broken/herdr-core");
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, FAKE_HC).unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let settings = hc.dir.join("config/herdr-app");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        json!({"core": broken}).to_string(),
+    )
+    .unwrap();
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
+    assert!(hc.alive(1));
+    assert_eq!(daemon.close(), 0);
+    drop(hc);
+    // 不在 PATH，分别由 HC_INSTALL_DIR 和登录 shell 的 PATH 找到。
+    for tag in ["d2", "d3"] {
+        let (hc, exe) = FakeHc::new(tag, "herdr-core", false);
+        let core = exe.parent().unwrap().to_string_lossy().into_owned();
+        let shell = hc.dir.join("login-shell");
+        std::fs::write(&shell, format!("#!/bin/sh\necho '{core}:/usr/bin:/bin'\n")).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = shell.to_string_lossy().into_owned();
+        let extra = if tag == "d2" {
+            [("HC_INSTALL_DIR", core.as_str())]
+        } else {
+            [("SHELL", shell.as_str())]
+        };
+        let mut daemon = hc.daemon(&extra);
+        daemon.start_cc_session("s1", &hc.dir.join("work"));
+        assert!(hc.calls().contains("run "), "{tag}: {}", hc.calls());
+        assert!(hc.alive(1));
+        assert_eq!(daemon.close(), 0);
+    }
 }
 
 /// 评审 #7 / #8 / #10 在真实 bridge 进程上：本测试充当 daemon。
