@@ -14,6 +14,7 @@ pub use capabilities::{CapabilityId, SessionCapabilities, VendorCapabilities};
 pub use trunk::AgentKind;
 pub use trunk::CONTEXT_KIND_KEY;
 pub use trunk::ClientCommand;
+pub use trunk::TerminalInfo;
 pub use trunk::{
     ActionDecision, ActionDecisionKind, ActionKind, ActionRequest, ActionRequestVendor,
     UserQuestion, UserQuestionOption, VendorControlPayload, VendorPanelPayload,
@@ -40,9 +41,9 @@ pub use vendor::codex::{CodexSessionOptions, McpOverride};
 pub use vendor::codex::{CodexVendorControl, CodexVendorPanelEvent};
 
 /// 契约产物版本。改动协议形态时手动 +1，并重生成快照。
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
-/// Aggregate JSON Schema for all v9 wire types. Snapshot-tested against
+/// Aggregate JSON Schema for all v10 wire types. Snapshot-tested against
 /// `protocol/agentdeck/agentdeck-protocol.schema.json`.
 pub fn protocol_schema() -> serde_json::Value {
     use schemars::schema_for;
@@ -64,6 +65,7 @@ pub fn protocol_schema() -> serde_json::Value {
             "HistoryResponse": serde_json::to_value(schema_for!(trunk::HistoryResponse)).unwrap(),
             "HistoryWarning": serde_json::to_value(schema_for!(trunk::HistoryWarning)).unwrap(),
             "HistoryReply": serde_json::to_value(schema_for!(trunk::HistoryReply)).unwrap(),
+            "TerminalInfo": serde_json::to_value(schema_for!(trunk::TerminalInfo)).unwrap(),
         }
     }))
 }

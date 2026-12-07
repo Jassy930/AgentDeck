@@ -2,7 +2,8 @@
 //!
 //! 会话列表和会话记录来自本机与经 ssh 连接的远端 `agentdeckd`，通过 `daemon`
 //! 模块按机器、按 agent 拉取。会话页底部可以续聊：发送、停止和审批经 daemon
-//! 事件流回到 `live` 状态，渲染在历史记录之后。
+//! 事件流回到 `live` 状态，渲染在历史记录之后。侧栏顶部的 “Herdr” 分组列出各机器
+//! hc 里的 agent 终端，点开只读查看（`herdr` 模块）。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agentdeck_protocol::{
     ActionKind, ActionRequest, ActionRequestVendor, AgentKind, ClaudeCodePermissionMode,
     ClientCommand, HistoryListItem, HistoryWarning, ImageAttachment, MAX_HISTORY_LIST_LIMIT,
-    ServerEvent, SessionCapabilities, ThreadId,
+    ServerEvent, SessionCapabilities, TerminalInfo, ThreadId,
 };
 use gpui::{
     App, ClipboardEntry, Context, DragMoveEvent, Entity, FocusHandle, Image, IntoElement,
@@ -31,6 +32,7 @@ use gpui_component::{
 };
 
 use crate::daemon;
+use crate::herdr::{self, TerminalView};
 use crate::live::LiveSession;
 use crate::machines;
 use crate::remotes;
@@ -43,6 +45,11 @@ use crate::versions;
 gpui::actions!(questions, [NextQuestion, PreviousQuestion]);
 // 新建会话 = 回到首页，在 agent 卡片上选来源。
 gpui::actions!(shell, [NewSession]);
+
+/// Herdr 终端列表的轮询间隔，从上一次返回后开始计时。
+const TERMINAL_POLL: Duration = Duration::from_secs(3);
+/// 结构化视图在终端工作中时每隔几次轮询重读一次历史。
+const WORKING_REREAD_POLLS: u64 = 5;
 
 /// 首屏和每次扩展的显示条数；多读一条用于判断是否还有会话。
 const SIDEBAR_LIMIT: usize = 50;
@@ -98,6 +105,12 @@ pub enum Stage {
     },
     /// 机器管理页：添加远端、查看每台机器与各 agent 的连接状态。
     Machines,
+    /// Herdr 终端的只读视图；不复用会话页，避免与同一 thread 的历史会话共用身份和续聊。
+    Terminal {
+        host: Host,
+        address: String,
+        view: TerminalView,
+    },
 }
 
 /// 虚拟列表在可见区上下额外排版的高度，避免快速滚动时出现空白。
@@ -156,7 +169,7 @@ impl Stage {
 
     pub fn key(&self) -> Option<SessionKey> {
         match self {
-            Stage::Empty | Stage::Machines => None,
+            Stage::Empty | Stage::Machines | Stage::Terminal { .. } => None,
             Stage::Session { session, .. } => Some(session.key()),
         }
     }
@@ -427,6 +440,8 @@ pub(crate) struct Machine {
     pub installing: bool,
     /// 最近一次安装 agentdeckd 的结果：成功为新 daemon 的 `--version`，失败为错误。
     pub install_result: Option<Result<String, String>>,
+    /// 这台机器 hc 里的 agent 终端；没装 hc 或协议不一致时为空。
+    pub terminals: Vec<TerminalInfo>,
 }
 
 impl Machine {
@@ -445,6 +460,7 @@ impl Machine {
             daemon_check_error: None,
             installing: false,
             install_result: None,
+            terminals: Vec::new(),
         }
     }
 
@@ -607,7 +623,15 @@ impl FrameStats {
 /// 侧栏列表的一行：日期分组标题，或指向 `Shell::sessions` 的会话。
 pub(crate) enum SidebarRow {
     Header(&'static str),
-    Session { index: usize, time: SharedString },
+    Session {
+        index: usize,
+        time: SharedString,
+    },
+    /// `Shell::machines[machine].terminals[index]`。
+    Terminal {
+        machine: usize,
+        index: usize,
+    },
 }
 
 /// 毫秒时间戳的本地日序号、年、月、日、时、分。零表示 adapter 没有可显示的时间。
@@ -771,6 +795,8 @@ pub struct Shell {
     pub(crate) update: update::Status,
     /// 自更新重启前停留的会话，等历史列表里出现后自动打开。
     reopen: Option<SessionKey>,
+    /// 终端视图同时只读一次，慢的 hc 不会堆积请求。
+    terminal_reading: bool,
 }
 
 impl Shell {
@@ -865,6 +891,7 @@ impl Shell {
             update_root: None,
             update: update::Status::Idle,
             reopen: None,
+            terminal_reading: false,
         };
         if connect_daemon {
             shell.add_machine(None, cx);
@@ -909,6 +936,7 @@ impl Shell {
         let events = machine.client.events();
         self.machines.push(machine);
         self.load_machine(id, cx);
+        self.poll_terminals(id, cx);
         // 机器移除后 Client 释放，读线程结束，通道关闭，这个任务随之退出。
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -1656,6 +1684,191 @@ impl Shell {
         .detach();
     }
 
+    /// 每台机器一个轮询：上一次返回后等 `TERMINAL_POLL` 再取终端列表；只对协议一致的
+    /// daemon 发，旧 daemon 不认识这条命令，只会等到超时并断开连接。
+    /// ponytail: 轮询而非 hc `events.subscribe`；需要更快的状态时再改成 daemon 推送。
+    fn poll_terminals(&mut self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut tick = 0u64;
+            loop {
+                let Ok(Some((ready, client))) = this.update(cx, |shell, _| {
+                    shell
+                        .machine(id)
+                        .map(|machine| (machine.supports_interaction(), machine.client.clone()))
+                }) else {
+                    break;
+                };
+                if ready {
+                    let listed = cx
+                        .background_executor()
+                        .spawn(async move { client.terminal_list() })
+                        .await;
+                    if this
+                        .update(cx, |shell, cx| shell.apply_terminals(id, listed, tick, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                tick += 1;
+                cx.background_executor().timer(TERMINAL_POLL).await;
+            }
+        })
+        .detach();
+    }
+
+    fn apply_terminals(
+        &mut self,
+        id: u64,
+        listed: Result<Vec<TerminalInfo>, String>,
+        tick: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // 读失败按空处理：hc 被卸载或挂掉时分组消失，其余功能不受影响。
+        let terminals = listed.unwrap_or_default();
+        let Some(machine) = self.machine(id) else {
+            return;
+        };
+        let open = match &self.stage {
+            Stage::Terminal { host, address, .. } if *host == machine.host => Some(address),
+            _ => None,
+        };
+        let state_of = |list: &[TerminalInfo]| {
+            open.and_then(|address| list.iter().find(|terminal| &terminal.address == address))
+                .and_then(|terminal| terminal.state.clone())
+        };
+        let (before, after) = (state_of(&machine.terminals), state_of(&terminals));
+        let is_open = open.is_some();
+        if machine.terminals != terminals {
+            if let Some(machine) = self.machine_mut(id) {
+                machine.terminals = terminals;
+            }
+            self.rebuild_rows(cx);
+            cx.notify();
+        }
+        if is_open {
+            let reread_history = before != after
+                || (after.as_deref() == Some("working") && tick.is_multiple_of(WORKING_REREAD_POLLS));
+            self.refresh_terminal(reread_history, cx);
+        }
+    }
+
+    pub fn open_terminal(&mut self, host: Host, address: String, cx: &mut Context<Self>) {
+        self.bypass_armed = false;
+        self.reads.clear_pending();
+        self.stage = Stage::Terminal {
+            host,
+            address,
+            view: TerminalView::Loading,
+        };
+        cx.notify();
+        self.refresh_terminal(true, cx);
+    }
+
+    /// 映射到历史的终端读结构化记录（加载中或 `reread_history` 时才重读），读失败退回屏幕；
+    /// 其余每次都重读屏幕文本。
+    fn refresh_terminal(&mut self, reread_history: bool, cx: &mut Context<Self>) {
+        if self.terminal_reading {
+            return;
+        }
+        let Stage::Terminal {
+            host,
+            address,
+            view,
+        } = &self.stage
+        else {
+            return;
+        };
+        let Some(machine) = self.machines.iter().find(|machine| machine.host == *host) else {
+            return;
+        };
+        let loading = matches!(view, TerminalView::Loading);
+        let mapped = machine
+            .terminals
+            .iter()
+            .find(|terminal| terminal.address == *address)
+            .and_then(|terminal| Some((terminal.agent_kind?, terminal.thread_id.clone()?)))
+            .filter(|_| loading || matches!(view, TerminalView::History { .. }));
+        if mapped.is_some() && !reread_history && !loading {
+            return;
+        }
+        let client = machine.client.clone();
+        let (host, address) = (host.clone(), address.clone());
+        self.terminal_reading = true;
+        cx.spawn(async move |this, cx| {
+            let target = address.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((kind, thread_id)) = mapped
+                        && let Ok((turns, _)) = client.history_read(kind, thread_id)
+                    {
+                        return Ok((kind, transcript::prepare(turns)));
+                    }
+                    Err(client.terminal_read(&target))
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.terminal_reading = false;
+                shell.finish_terminal_read(&host, &address, read, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_terminal_read(
+        &mut self,
+        host: &Host,
+        address: &str,
+        read: Result<(AgentKind, Vec<transcript::Block>), Result<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_read_id += 1;
+        let next_read_id = self.next_read_id;
+        let Stage::Terminal {
+            host: open_host,
+            address: open_address,
+            view,
+        } = &mut self.stage
+        else {
+            return;
+        };
+        if open_host != host || open_address != address {
+            // 读的途中换了终端：新终端的首次读取被上面的单请求限制挡掉了，现在补上。
+            if matches!(view, TerminalView::Loading) {
+                self.refresh_terminal(true, cx);
+            }
+            return;
+        }
+        match read {
+            Ok((agent, blocks)) => match view {
+                TerminalView::History {
+                    blocks: current, ..
+                } => *current = blocks.into(),
+                _ => {
+                    let list = transcript_list();
+                    list.reset(transcript::collapsed_indices(&blocks).count());
+                    transcript::scroll_to_end(&list);
+                    *view = TerminalView::History {
+                        blocks: blocks.into(),
+                        agent,
+                        list,
+                        read_id: next_read_id,
+                    };
+                }
+            },
+            Err(Ok(text)) => *view = TerminalView::Screen(text),
+            // 刷新失败时保留上一屏，只有首次读取失败才显示错误。
+            Err(Err(message)) => {
+                if !matches!(view, TerminalView::Screen(_)) {
+                    *view = TerminalView::Failed(message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn reopen_after_update(&mut self, cx: &mut Context<Self>) {
         let Some(key) = &self.reopen else {
             return;
@@ -1888,7 +2101,9 @@ impl Shell {
         {
             self.agent_filter = None;
         }
-        if self.stage.key().is_some_and(|key| key.0 == host) {
+        if self.stage.key().is_some_and(|key| key.0 == host)
+            || matches!(&self.stage, Stage::Terminal { host: open, .. } if *open == host)
+        {
             self.show_empty(cx);
         }
         self.save_remotes();
@@ -1960,7 +2175,32 @@ impl Shell {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         let (today, current_year, ..) = local_time(now).unwrap_or_default();
-        self.rows = sidebar_rows(
+        // Herdr 分组在最前：正在跑的终端比历史更常看。
+        let mut rows: Vec<SidebarRow> = self
+            .machines
+            .iter()
+            .enumerate()
+            .flat_map(|(machine_index, machine)| {
+                machine
+                    .terminals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, terminal)| {
+                        herdr::matches(terminal, &query)
+                            && self.agent_filter.as_ref().is_none_or(|(host, kind)| {
+                                machine.host == *host && terminal.agent_kind == Some(*kind)
+                            })
+                    })
+                    .map(move |(index, _)| SidebarRow::Terminal {
+                        machine: machine_index,
+                        index,
+                    })
+            })
+            .collect();
+        if !rows.is_empty() {
+            rows.insert(0, SidebarRow::Header("Herdr"));
+        }
+        rows.extend(sidebar_rows(
             self.sessions
                 .iter()
                 .enumerate()
@@ -1968,7 +2208,8 @@ impl Shell {
                 .map(|(index, session)| (index, local_time(session.item.last_active_ms))),
             today,
             current_year,
-        );
+        ));
+        self.rows = rows;
         let cursor = self.sidebar_cursor.clone();
         if cursor.is_some_and(|cursor| {
             !self.rows.iter().any(|row| {
@@ -1986,7 +2227,7 @@ impl Shell {
             .enumerate()
             .filter_map(|(row, entry)| match entry {
                 SidebarRow::Session { index, .. } => Some((row, &self.sessions[*index])),
-                SidebarRow::Header(_) => None,
+                SidebarRow::Header(_) | SidebarRow::Terminal { .. } => None,
             })
             .unzip()
     }
@@ -3460,7 +3701,7 @@ fn mode_menu_label(mode: ClaudeCodePermissionMode) -> &'static str {
     }
 }
 
-fn placeholder(text: &str, cx: &App) -> impl IntoElement + use<> {
+pub(crate) fn placeholder(text: &str, cx: &App) -> impl IntoElement + use<> {
     v_flex().flex_1().items_center().justify_center().child(
         div()
             .text_sm()
@@ -3487,7 +3728,7 @@ fn read_only_notice(cx: &App) -> impl IntoElement + use<> {
 }
 
 /// 会话头部的元信息标签。
-fn meta_chip(cx: &App) -> gpui::Div {
+pub(crate) fn meta_chip(cx: &App) -> gpui::Div {
     h_flex()
         .gap_1p5()
         .items_center()
@@ -3679,6 +3920,23 @@ impl Render for Shell {
         let main = match &self.stage {
             Stage::Empty => self.render_empty(cx).into_any_element(),
             Stage::Machines => machines::render(self, cx).into_any_element(),
+            Stage::Terminal {
+                host,
+                address,
+                view,
+            } => {
+                let terminal = self
+                    .machines
+                    .iter()
+                    .find(|machine| machine.host == *host)
+                    .and_then(|machine| {
+                        machine
+                            .terminals
+                            .iter()
+                            .find(|terminal| terminal.address == *address)
+                    });
+                herdr::render_page(host, terminal, address, view, window, cx).into_any_element()
+            }
             Stage::Session {
                 session,
                 transcript,
@@ -3844,6 +4102,7 @@ mod tests {
             .map(|row| match row {
                 SidebarRow::Header(label) => label.to_string(),
                 SidebarRow::Session { index, time } => format!("{index}@{time}"),
+                SidebarRow::Terminal { .. } => unreachable!("sidebar_rows only yields sessions"),
             })
             .collect();
         assert_eq!(
@@ -3898,7 +4157,7 @@ mod tests {
             .iter()
             .filter_map(|row| match row {
                 SidebarRow::Session { time, .. } => Some(time.as_ref()),
-                SidebarRow::Header(_) => None,
+                SidebarRow::Header(_) | SidebarRow::Terminal { .. } => None,
             })
             .collect();
         assert_eq!(times, ["23:59", "2025/12/30"]);

@@ -118,6 +118,31 @@ pub fn render(
                             .items_end()
                             .pb_1()
                             .child(section_label(label, cx)),
+                        SidebarRow::Terminal { machine, index } => {
+                            let Some((host, terminal)) =
+                                shell.machines.get(*machine).and_then(|machine| {
+                                    Some((
+                                        machine.host.clone(),
+                                        machine.terminals.get(*index)?.clone(),
+                                    ))
+                                })
+                            else {
+                                return row_div;
+                            };
+                            let is_selected = matches!(
+                                &shell.stage,
+                                Stage::Terminal { host: open, address, .. }
+                                    if *open == host && *address == terminal.address
+                            );
+                            row_div.pb_1().child(crate::herdr::sidebar_row(
+                                host,
+                                terminal,
+                                is_selected,
+                                shell.sidebar_width,
+                                window,
+                                cx,
+                            ))
+                        }
                         SidebarRow::Session { index, time } => {
                             let session = &shell.sessions[*index];
                             let is_selected = selected.as_ref().is_some_and(|key| session.is(key));

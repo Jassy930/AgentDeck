@@ -248,6 +248,7 @@ fn reply_key(value: &serde_json::Value) -> Option<String> {
         reply @ ("agentCapabilities" | "agentInstall" | "agentUpdate") => {
             Some(format!("{reply}:{}", value.get("agentKind")?.as_str()?))
         }
+        "terminalRead" => Some(format!("terminalRead:{}", value.get("terminal")?.as_str()?)),
         reply => Some(reply.to_string()),
     }
 }
@@ -404,6 +405,10 @@ impl Connection {
                 command.clone(),
                 format!("{expected_reply}:{}", agent_kind.as_str()),
             ),
+            // 并发读不同终端时按地址配对回复。
+            ClientCommand::TerminalRead { terminal } => {
+                (command.clone(), format!("{expected_reply}:{terminal}"))
+            }
             command => (command.clone(), expected_reply.to_string()),
         };
         // 先登记再写入，回复不会早于等待者；登记与读线程判活在同一把锁下。
@@ -675,6 +680,25 @@ impl Client {
         let mut reply = self.round_trip(&ClientCommand::AgentList, "agentList")?;
         let agents = reply["agents"].take();
         serde_json::from_value(agents).map_err(|source| format!("解析 agent 列表失败：{source}"))
+    }
+
+    /// daemon 所在机器终端宿主里的 agent 终端；只对协议一致的 daemon 调用，
+    /// 旧 daemon 不认识这条命令，只会等到超时。
+    pub fn terminal_list(&self) -> Result<Vec<agentdeck_protocol::TerminalInfo>> {
+        let mut reply = self.round_trip(&ClientCommand::TerminalList, "terminalList")?;
+        serde_json::from_value(reply["terminals"].take())
+            .map_err(|source| format!("解析终端列表失败：{source}"))
+    }
+
+    /// 一个终端当前的屏幕文本。
+    pub fn terminal_read(&self, terminal: &str) -> Result<String> {
+        let reply = self.round_trip(
+            &ClientCommand::TerminalRead {
+                terminal: terminal.to_string(),
+            },
+            "terminalRead",
+        )?;
+        Ok(reply["text"].as_str().unwrap_or_default().to_string())
     }
 
     pub fn agent_capabilities(&self, agent_kind: AgentKind) -> Result<SessionCapabilities> {

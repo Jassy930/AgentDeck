@@ -4,6 +4,7 @@
 )]
 
 mod daemon;
+mod herdr;
 mod live;
 mod machines;
 mod platform;

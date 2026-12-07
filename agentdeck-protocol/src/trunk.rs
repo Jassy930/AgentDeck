@@ -627,6 +627,37 @@ pub enum ClientCommand {
         #[serde(rename = "agentKind")]
         agent_kind: AgentKind,
     },
+    /// daemon 所在机器上终端宿主里的 agent 终端；没有终端宿主时回空列表。
+    TerminalList,
+    /// 只读取一个终端当前的屏幕文本。
+    TerminalRead {
+        terminal: String,
+    },
+}
+
+/// 终端宿主（如 herdr-core）里的一个 agent 终端，只读展示用。
+/// `app` / `state` / `kind` 是程序自己上报的原词，不翻译。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalInfo {
+    /// 宿主内地址，如 `t5`；其他机器上的为 `machine/t7`。
+    pub address: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// 能识别出的 agent。
+    #[serde(default)]
+    pub agent_kind: Option<AgentKind>,
+    /// 映射到该 agent 的历史会话时给出，客户端可用 History Read 显示结构化记录。
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -43,6 +43,7 @@
 - `plans/2026-08-17-agentdeckd-minimum-stable-boundary-design.md`：desktop 接入前的 Codex-only M0、生命周期、不变量和验收门禁；代码及验证状态见 `AGENTDECKD_STATUS.md`。
 - `plans/2026-09-21-backend-m0-cli-implementation.md`：累计 streaming、持久 CLI、生产记录/诊断与本地验证证据。
 - `plans/2026-12-07-herdr-core-backend-evaluation.md`：评估后端切到 herdr-core（hc）与多 agent 编排接入方式；结论是不全量替换，推荐让 AgentDeck 会话经代理终端加入 hc 网络（C′），待用户拍板。
+- `plans/2026-12-07-herdr-terminals-readonly-design.md`：只读 demo——侧栏 “Herdr” 分组经 agentdeckd（协议 v10 `TerminalList` / `TerminalRead`）查看 hc 里的 agent 终端；映射规则、刷新方式与验收。
 - `plans/2026-12-07-herdr-core-install-survey.md`：AgentDeck 自带安装 herdr-core 的调研：本机缺失时调官方用户级安装器，远端用 `hc machine add --install`，C′ 两端最低 0.1.23。
 
 ### iOS 前端计划（2026-07-03）

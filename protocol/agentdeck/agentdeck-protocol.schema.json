@@ -1035,6 +1035,42 @@
             "command"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "daemon 所在机器上终端宿主里的 agent 终端；没有终端宿主时回空列表。",
+          "properties": {
+            "command": {
+              "enum": [
+                "terminalList"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "只读取一个终端当前的屏幕文本。",
+          "properties": {
+            "command": {
+              "enum": [
+                "terminalRead"
+              ],
+              "type": "string"
+            },
+            "terminal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command",
+            "terminal"
+          ],
+          "type": "object"
         }
       ],
       "title": "ClientCommand"
@@ -5075,8 +5111,88 @@
       ],
       "title": "SessionStart",
       "type": "object"
+    },
+    "TerminalInfo": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "definitions": {
+        "AgentKind": {
+          "enum": [
+            "codex",
+            "claude_code"
+          ],
+          "type": "string"
+        }
+      },
+      "description": "终端宿主（如 herdr-core）里的一个 agent 终端，只读展示用。 `app` / `state` / `kind` 是程序自己上报的原词，不翻译。",
+      "properties": {
+        "address": {
+          "description": "宿主内地址，如 `t5`；其他机器上的为 `machine/t7`。",
+          "type": "string"
+        },
+        "agentKind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "能识别出的 agent。"
+        },
+        "app": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "default": null,
+          "description": "映射到该 agent 的历史会话时给出，客户端可用 History Read 显示结构化记录。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "title": "TerminalInfo",
+      "type": "object"
     }
   },
-  "title": "AgentDeck Protocol v9",
+  "title": "AgentDeck Protocol v10",
   "type": "object"
 }

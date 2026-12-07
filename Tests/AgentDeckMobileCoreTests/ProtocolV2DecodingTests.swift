@@ -306,6 +306,21 @@ final class ProtocolV2DecodingTests: XCTestCase {
         }
     }
 
+    func testTerminalCommandsWireEncodingAndDecoding() throws {
+        let list = try JSONEncoder().encode(ClientCommand.terminalList)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: list) as? [String: String],
+            ["command": "terminalList"])
+
+        let expected = ["command": "terminalRead", "terminal": "t5"]
+        let encoded = try JSONEncoder().encode(ClientCommand.terminalRead(terminal: "t5"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: encoded) as? [String: String], expected)
+        let wire = try JSONSerialization.data(withJSONObject: expected)
+        guard case let .terminalRead(terminal) = try JSONDecoder().decode(ClientCommand.self, from: wire)
+        else { return XCTFail("expected terminalRead") }
+        XCTAssertEqual(terminal, "t5")
+    }
+
     func testEncodeClientCommandSessionStartCodex() throws {
         let cmd: ClientCommand = .sessionStart(SessionStart(
             sessionId: "session-1",

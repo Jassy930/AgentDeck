@@ -15,3 +15,4 @@ pub(crate) mod platform;
 pub(crate) mod process;
 pub mod record;
 pub mod runtime;
+pub mod terminals;

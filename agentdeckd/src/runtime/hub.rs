@@ -429,6 +429,38 @@ impl RuntimeHub {
             command @ ClientCommand::VendorControl { .. } => {
                 let _ = lifecycle_tx.send(command);
             }
+            // 终端宿主要起 hc 子进程，spawn 出去不阻塞 stdin；每次恰好一条回复。
+            ClientCommand::TerminalList => {
+                let admin_tx = admin_tx.clone();
+                tokio::spawn(async move {
+                    let reply = match crate::terminals::list().await {
+                        Ok(terminals) => serde_json::json!({
+                            "reply": "terminalList",
+                            "terminals": terminals,
+                        }),
+                        Err(error) => serde_json::json!({
+                            "reply": "terminalList",
+                            "terminals": [],
+                            "error": error,
+                        }),
+                    };
+                    let _ = admin_tx.send(reply.to_string()).await;
+                });
+            }
+            ClientCommand::TerminalRead { terminal } => {
+                let admin_tx = admin_tx.clone();
+                tokio::spawn(async move {
+                    let mut reply = serde_json::json!({
+                        "reply": "terminalRead",
+                        "terminal": terminal,
+                    });
+                    match crate::terminals::read(&terminal).await {
+                        Ok(text) => reply["text"] = text.into(),
+                        Err(error) => reply["error"] = serde_json::json!(error),
+                    }
+                    let _ = admin_tx.send(reply.to_string()).await;
+                });
+            }
             ClientCommand::History(req) => {
                 // Task 4C — Phase 4 finalization: route through the
                 // router's `handle_history`, which routes by agent kind

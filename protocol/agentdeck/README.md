@@ -12,7 +12,13 @@
 重生成快照；仅清除不属于本地 IPC 的聚合根不改变版本。`cargo test` 的 drift 测试
 会在类型与快照脱节时失败。
 
-当前为 v7。新增 `ClientCommand::AgentInstall { agentKind }`，由 adapter 提供官方安装命令；
+当前为 v10。新增只读的 `ClientCommand::TerminalList` 与 `ClientCommand::TerminalRead { terminal }`：
+admin 回复分别为 `{"reply":"terminalList","terminals":[TerminalInfo…]}`（终端宿主出错时另带 `error`、列表为空）
+和 `{"reply":"terminalRead","terminal":"t5","text":"…"}`（失败带 `error`，回显 `terminal` 供并发配对）。
+`TerminalInfo` 纳入生成快照，字段全部中立；`app` / `state` / `kind` 是程序自报的原词。旧 daemon 收到这两条命令
+只会回 parse-error 事件，客户端必须先确认协议为 v10。Swift mirror 同步两条命令编解码。
+
+v7 新增 `ClientCommand::AgentInstall { agentKind }`，由 adapter 提供官方安装命令；
 admin 回复以 `reply: "agentInstall"` 和 `agentKind` 标识目标，成功携带 `output`，失败携带 `error`。
 v6 增加 `ClientCommand::AgentUpdate { agentKind }`，admin 回复以
 `reply: "agentUpdate"` 和 `agentKind` 标识目标，成功携带 `output`，失败携带 `error`。

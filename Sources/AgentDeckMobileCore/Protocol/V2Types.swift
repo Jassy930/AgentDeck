@@ -1246,9 +1246,11 @@ public enum ClientCommand: Codable, Sendable {
     case agentCapabilities(agentKind: AgentKind)
     case agentUpdate(agentKind: AgentKind)
     case agentInstall(agentKind: AgentKind)
+    case terminalList
+    case terminalRead(terminal: String)
 
     private enum CodingKeys: String, CodingKey {
-        case command, agentKind, prompt, sessionId, turnId, decision, payload
+        case command, agentKind, prompt, sessionId, turnId, decision, payload, terminal
     }
 
     public init(from decoder: Decoder) throws {
@@ -1293,6 +1295,9 @@ public enum ClientCommand: Codable, Sendable {
         case "agentInstall":
             let k = try c.decode(AgentKind.self, forKey: .agentKind)
             self = .agentInstall(agentKind: k)
+        case "terminalList": self = .terminalList
+        case "terminalRead":
+            self = .terminalRead(terminal: try c.decode(String.self, forKey: .terminal))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .command, in: c, debugDescription: "unknown ClientCommand: \(cmd)"
@@ -1343,6 +1348,10 @@ public enum ClientCommand: Codable, Sendable {
         case .agentInstall(let k):
             try c.encode("agentInstall", forKey: .command)
             try c.encode(k, forKey: .agentKind)
+        case .terminalList: try c.encode("terminalList", forKey: .command)
+        case .terminalRead(let terminal):
+            try c.encode("terminalRead", forKey: .command)
+            try c.encode(terminal, forKey: .terminal)
         }
     }
 }

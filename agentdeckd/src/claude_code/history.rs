@@ -77,6 +77,20 @@ fn claude_projects_root() -> Option<PathBuf> {
     )
 }
 
+/// 正在运行的 CC 进程当前的 session id：读 `~/.claude/sessions/<pid>.json`。
+/// 这是 CC 未文档化的内部文件，只读它的 `sessionId`，不碰同目录的 `.key`（K9）。
+pub fn live_session_id(pid: u32) -> Option<String> {
+    let path = crate::platform::home_dir()?
+        .join(".claude")
+        .join("sessions")
+        .join(format!("{pid}.json"));
+    let record: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    record["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 // ── claude agents --json parser (best-effort live-agent enrichment) ─────────
 
 /// Subset of fields `claude agents --json` returns. Real shape includes
