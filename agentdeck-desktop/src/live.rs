@@ -1528,6 +1528,7 @@ mod tests {
         // 复审三 #1：本地回执还在途中，不能再发一条顶掉它。
         let caps = crate::session_router::test_capabilities(AgentKind::ClaudeCode);
         assert!(!live.can_send(Some(&caps)), "a local send is still pending");
+        assert_eq!(live.activity(), Some(super::Activity::Working));
         assert!(
             live.send("other".into(), Vec::new(), "/repo".into(), Some(&caps))
                 .is_none()
