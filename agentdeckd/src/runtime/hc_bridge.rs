@@ -651,16 +651,34 @@ fn notes_disabled() -> bool {
         })
 }
 
-/// sessionId → 代理终端地址与放着选中 hc 的目录，供 CC adapter 注入 `HC_TERMINAL_ID` 并前置 PATH。
+/// 一个会话在 hc 网络里的身份，供 CC adapter 注入环境：`HC_TERMINAL_ID`、
+/// 把 `bin`（内有固定的 `hc` 启动脚本）前置到 PATH、[`HC_EXE_ENV`] 为本次握手过的 hc 入口。
+#[derive(Clone)]
+pub struct ProxyEnv {
+    pub terminal: String,
+    pub bin: PathBuf,
+    pub hc: PathBuf,
+}
+
+/// CC 进程里 `hc` 启动脚本要执行的入口（绝对路径），每个会话各自一份。
+pub const HC_EXE_ENV: &str = "AGENTDECK_HC_EXE";
+
+/// 私有 `bin/hc`：执行本进程环境里的入口并透传参数。脚本内容固定，不随会话的选择变化；
+/// 入口自己的 `$0` 是原路径，按自身位置找配套文件的入口脚本照常工作。
+const HC_LAUNCHER: &str = "#!/bin/sh\n\
+# AgentDeck: run this session's hc entry (set per CC process).\n\
+[ -n \"$AGENTDECK_HC_EXE\" ] || { echo 'agentdeck: AGENTDECK_HC_EXE is not set' >&2; exit 127; }\n\
+exec \"$AGENTDECK_HC_EXE\" \"$@\"\n";
+
+/// sessionId → 代理身份。
 /// ponytail: 进程级表，避免为几个环境变量改 Agent trait；需要按会话传更多运行参数时再改签名。
-static TERMINALS: LazyLock<Mutex<HashMap<SessionId, (String, Option<PathBuf>)>>> =
-    LazyLock::new(Default::default);
+static TERMINALS: LazyLock<Mutex<HashMap<SessionId, ProxyEnv>>> = LazyLock::new(Default::default);
 
 /// 本进程的代理表，供 CC owner 回报 vendor 撤销（见 [`action_withdrawn`]）。
 static ACTIVE: LazyLock<Mutex<Weak<Inner>>> = LazyLock::new(|| Mutex::new(Weak::new()));
 
-/// 这个会话的代理终端地址，以及以 `hc` 为名链接到选中程序的目录（没有代理时为 `None`）。
-pub fn proxy_terminal(session_id: &SessionId) -> Option<(String, Option<PathBuf>)> {
+/// 这个会话的代理身份（没有代理时为 `None`）。
+pub fn proxy_terminal(session_id: &SessionId) -> Option<ProxyEnv> {
     TERMINALS.lock().unwrap().get(session_id).cloned()
 }
 
@@ -782,7 +800,10 @@ impl HcBridge {
         let Some(hc) = self.ready().await else {
             return false;
         };
-        let bin = Self::link_hc(&self.inner.dir, &hc);
+        // 启动脚本准备不好就不起代理，会话按基础会话启动。
+        let Some(bin) = Self::launcher(&self.inner.dir) else {
+            return false;
+        };
         let session_id = &start.session_id;
         let ticket = uuid::Uuid::new_v4().simple().to_string();
         let (bound_tx, bound_rx) = oneshot::channel();
@@ -844,10 +865,14 @@ impl HcBridge {
                     "hc_bridge_attach",
                     &format!("session {} proxy {address}", session_id.0),
                 );
-                TERMINALS
-                    .lock()
-                    .unwrap()
-                    .insert(session_id.clone(), (address.clone(), bin));
+                TERMINALS.lock().unwrap().insert(
+                    session_id.clone(),
+                    ProxyEnv {
+                        terminal: address.clone(),
+                        bin,
+                        hc,
+                    },
+                );
                 if let Some(proxy) = proxies.get_mut(session_id) {
                     proxy.address = Some(address);
                 }
@@ -913,28 +938,29 @@ impl HcBridge {
         }
     }
 
-    /// 选中的 hc 以 `hc` 为名链接进私有目录（前置到 CC 的 PATH）：会话里的回信和开子终端用的
-    /// 就是这次握手过的程序，只有 `herdr-core` 文件名的安装也能按 `hc` 调用。
-    /// 先建临时名再 rename，运行中的会话不会碰上链接缺失的瞬间。失败时返回 `None`，CC 退回自己的 PATH。
+    /// 私有目录里的固定 `hc` 启动脚本（见 [`HC_LAUNCHER`]），返回它所在的目录。
+    /// 先写临时名再 rename，运行中的会话不会碰上脚本缺失或写了一半的瞬间。
     #[cfg(unix)]
-    fn link_hc(dir: &Path, hc: &Path) -> Option<PathBuf> {
+    fn launcher(dir: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
         let tmp = bin.join(format!(".hc-{}", uuid::Uuid::new_v4().simple()));
-        let linked = std::fs::create_dir_all(&bin)
-            .and_then(|()| std::os::unix::fs::symlink(hc, &tmp))
+        let written = std::fs::create_dir_all(&bin)
+            .and_then(|()| std::fs::write(&tmp, HC_LAUNCHER))
+            .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
             .and_then(|()| std::fs::rename(&tmp, bin.join("hc")));
-        match linked {
+        match written {
             Ok(()) => Some(bin),
             Err(error) => {
                 let _ = std::fs::remove_file(&tmp);
-                crate::diag::log("hc_bridge_link_failed", &error.to_string());
+                crate::diag::log("hc_bridge_unavailable", &format!("hc 启动脚本：{error}"));
                 None
             }
         }
     }
 
     #[cfg(not(unix))]
-    fn link_hc(_: &Path, _: &Path) -> Option<PathBuf> {
+    fn launcher(_: &Path) -> Option<PathBuf> {
         None
     }
 
