@@ -99,7 +99,11 @@ impl ClaudeCodeAdapter {
             let path = std::env::join_paths(
                 std::iter::once(proxy.bin).chain(std::env::split_paths(&inherited)),
             );
+            // 嵌套 daemon 沿用外层的原始 PATH，入口按名字转发时也能找到底层 hc。
+            let entry_path =
+                std::env::var_os(crate::runtime::hc_bridge::HC_PATH_ENV).unwrap_or(inherited);
             cmd.env("HC_TERMINAL_ID", proxy.terminal)
+                .env(crate::runtime::hc_bridge::HC_PATH_ENV, entry_path)
                 .env(crate::runtime::hc_bridge::HC_EXE_ENV, proxy.hc)
                 .env_remove("HC_SCOPE");
             if let Ok(path) = path {

@@ -24,6 +24,7 @@ CC 子进程环境 HC_TERMINAL_ID=<代理> → 它执行的 hc send / hc run 以
 
 - **位置（N3）**：编排逻辑全部在 `agentdeckd/src/runtime/hc_bridge.rs`；CC adapter 只多读一次 `proxy_terminal(sessionId)` 注入环境变量。
 - **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（与机器页同一套发现规则，发现结果在 daemon 内缓存 30 秒，并要求运行中的 core 握手为第 1 代且 ≥ 0.1.23，见“评审修复” #11），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，最多 30 秒后的新会话即可加入。
+- **回信入口**：daemon 首次绑定 socket 时写入固定的私有 `bin/hc`，后续会话复用该文件。每个会话登记前都实际执行 `bin/hc --version`，要求命令在 5 秒内成功退出且首行是有效的 hc 版本。自定义入口留下持有输出句柄的后台进程也能通过。会话调用 `hc` 时，启动脚本恢复加入私有目录之前的 PATH，再执行本会话握手过的入口，因此入口可用 `exec hc "$@"` 转发给 PATH 里的 hc。
 - **会话启动**（lifecycle worker，`router.start_session` 之前）：只对 `claude_code`，先在代理表里**预留**本次启动（带一次性凭据），再执行
   `hc run --bg --json --rm --no-parent --no-notify --label agentdeck.session=<id> --cwd <cwd> -- <agentdeckd> bridge --session <id> --socket <path> --ticket-file <path>`，
   去掉 `HC_TERMINAL_ID` / `HC_SCOPE`（代理不冒用 daemon 所在终端的身份，也不当它的子终端），5 秒超时；拿到地址且 bridge 已握手（再等至多 5 秒）后才登记地址、注入环境变量。任何失败只撤销本次预留（未握手的终端尽力 `hc kill`），会话照常启动。同 id 已有代理（重复启动）时不动它。`start_session` 返回后通知代理“已登记”，此后才开始投递。

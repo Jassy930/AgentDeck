@@ -1246,6 +1246,95 @@ fn configure_core(hc: &FakeHc, core: &Path) {
     .unwrap();
 }
 
+#[test]
+fn fake_hc_launcher_version_accepts_exit_with_background_output_open() {
+    let (hc, exe) = FakeHc::new("bgv", "hc", true);
+    // 只在启动脚本预检时留后台进程。会话启动后再写 stderr，确认预检已释放输出。
+    let body = FAKE_HC.replace(
+        "--version) echo",
+        r#"--version)
+    if [ -n "$AGENTDECK_HC_EXE" ]; then
+      (
+        while [ -d "$d" ] && [ ! -e "$d/session-started" ]; do sleep 0.1; done
+        [ -d "$d" ] || exit
+        trap '' PIPE
+        if /bin/echo 'late output' >&2; then result=writable; else result=closed; fi
+        echo "$result" > "$d/write-result"
+      ) &
+    fi
+    echo"#,
+    );
+    std::fs::write(exe, body).unwrap();
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert_eq!(
+        cc_run(&mut daemon, "s1", "v1", "echo id=$HC_TERMINAL_ID"),
+        "ran: id=t1",
+        "{}",
+        hc.diag()
+    );
+    std::fs::write(hc.dir.join("session-started"), "").unwrap();
+    let result = wait_until("background write", Duration::from_secs(5), || {
+        std::fs::read_to_string(hc.dir.join("write-result"))
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    assert_eq!(result.trim(), "closed");
+    assert_eq!(daemon.close(), 0);
+}
+
+#[test]
+fn fake_hc_launcher_entry_forwards_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hc, _) = FakeHc::new("fwd", "hc", true);
+    let entry = hc.dir.join("hc-entry");
+    // 再次进入时立即退出，让回信失败可见。
+    std::fs::write(
+        &entry,
+        r#"#!/bin/sh
+[ -z "$IN_HC_ENTRY" ] || exit 42
+export IN_HC_ENTRY=1
+exec hc "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    configure_core(&hc, &entry);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert_eq!(
+        cc_run(&mut daemon, "s1", "f1", "printenv AGENTDECK_HC_EXE"),
+        format!("ran: {}", entry.display())
+    );
+    cc_reply(&mut daemon, &hc, "s1", "f2", "forwarded");
+    assert!(hc.calls().contains("send t9 forwarded\nsend-from=t1\n"));
+    assert_eq!(daemon.close(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fake_hc_launcher_keeps_old_session_working_after_new_file_execute_denied() {
+    let (hc, exe) = FakeHc::new("acl", "herdr-core", false);
+    configure_core(&hc, &exe);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    let bin = std::env::temp_dir().join(format!("agentdeck-hc-{}/bin", daemon.child.id()));
+    let denied = Command::new("/bin/chmod")
+        .args(["+a", "everyone deny execute,file_inherit,only_inherit"])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(denied.success(), "chmod +a failed");
+    cc_reply(&mut daemon, &hc, "s1", "a1", "before");
+    daemon.start_cc_session("s2", &hc.dir.join("work"));
+    cc_reply(&mut daemon, &hc, "s1", "a2", "after");
+    cc_reply(&mut daemon, &hc, "s2", "b1", "second");
+    let calls = hc.calls();
+    assert!(calls.contains("send t9 after\nsend-from=t1\n"), "{calls}");
+    assert!(calls.contains("send t9 second\nsend-from=t2\n"), "{calls}");
+    assert_eq!(daemon.close(), 0);
+}
+
 /// CC 里执行 `hc send t9 <text>`，返回前断言成功。
 fn cc_reply(daemon: &mut Daemon, hc: &FakeHc, session: &str, turn: &str, text: &str) {
     daemon.send(json!({
@@ -1389,23 +1478,16 @@ fn fake_hc_nested_launch_uses_outer_entry() {
     assert_eq!(outer.close(), 0);
 }
 
-/// 复审四 #2：启动脚本所在目录不让执行（像 noexec 的 TMPDIR；这里用 macOS 的 ACL 禁止执行
-/// 新文件）：登记代理前实际跑一次启动脚本，失败就按基础会话启动并记下原因。
-#[cfg(target_os = "macos")]
+/// 即使复用启动脚本，每个新会话仍须通过执行预检。
 #[test]
 fn fake_hc_launcher_not_executable_falls_back_to_basic_session() {
+    use std::os::unix::fs::PermissionsExt;
     let (hc, _) = FakeHc::new("nx", "hc", true);
     let mut daemon = hc.daemon(&[]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
     assert!(hc.alive(1), "{}", hc.calls());
-    let bin = std::env::temp_dir().join(format!("agentdeck-hc-{}/bin", daemon.child.id()));
-    assert!(bin.is_dir(), "{}", bin.display());
-    let denied = Command::new("/bin/chmod")
-        .args(["+a", "everyone deny execute,file_inherit,only_inherit"])
-        .arg(&bin)
-        .status()
-        .unwrap();
-    assert!(denied.success(), "chmod +a failed");
+    let launcher = std::env::temp_dir().join(format!("agentdeck-hc-{}/bin/hc", daemon.child.id()));
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o644)).unwrap();
     daemon.start_cc_session("s2", &hc.dir.join("work"));
     assert_eq!(
         cc_run(&mut daemon, "s2", "n1", "echo id=$HC_TERMINAL_ID"),

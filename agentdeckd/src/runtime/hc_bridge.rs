@@ -661,6 +661,8 @@ pub struct ProxyEnv {
 }
 
 pub use crate::hc_locate::HC_EXE_ENV;
+/// 会话注入私有 bin 之前的 PATH，供所选入口按名称调用 hc。
+pub const HC_PATH_ENV: &str = "AGENTDECK_HC_PATH";
 
 /// 私有 `bin/hc`：执行本进程环境里的入口（[`HC_EXE_ENV`]）并透传参数。脚本内容固定，不随会话的
 /// 选择变化；入口自己的 `$0` 是原路径，按自身位置找配套文件的入口脚本照常工作。入口指回脚本
@@ -670,9 +672,11 @@ fn hc_launcher() -> String {
         "#!/bin/sh\n{mark}\n\
 [ -n \"${env}\" ] || {{ echo 'agentdeck: {env} is not set' >&2; exit 127; }}\n\
 [ \"${env}\" -ef \"$0\" ] && {{ echo 'agentdeck: {env} points at this launcher' >&2; exit 126; }}\n\
+PATH=\"${{{path_env}-$PATH}}\"; export PATH\n\
 exec \"${env}\" \"$@\"\n",
         mark = crate::hc_locate::LAUNCHER_MARK,
         env = HC_EXE_ENV,
+        path_env = HC_PATH_ENV,
     )
 }
 
@@ -698,30 +702,64 @@ pub fn action_withdrawn(session_id: &SessionId, request_id: &str) {
 }
 
 /// 用本会话将得到的环境实际执行一次启动脚本：`hc --version` 要成功并报出 hc 版本。
+#[cfg(unix)]
 async fn launcher_runs(bin: &Path, hc: &Path) -> Result<(), String> {
+    use std::io;
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    // 保留写端的副本。入口退出时 shutdown 也会关闭后台进程继承的写端，
+    // 读端仍能取完已经写入的字节，随后立即收到 EOF。
+    fn capture() -> io::Result<(UnixStream, tokio::net::UnixStream)> {
+        let (writer, reader) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        Ok((writer, tokio::net::UnixStream::from_std(reader)?))
+    }
+
     let launcher = bin.join("hc");
-    let output = tokio::time::timeout(
-        HC_TIMEOUT,
-        tokio::process::Command::new(&launcher)
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let probe = async {
+        let (out, mut out_reader) = capture()?;
+        let (err, mut err_reader) = capture()?;
+        let mut child = tokio::process::Command::new(&launcher)
             .arg("--version")
             .env(HC_EXE_ENV, hc)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(out.try_clone()?))
+            .stderr(OwnedFd::from(err.try_clone()?))
             .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("{} --version 超时", launcher.display()))?
-    .map_err(|error| format!("{} 执行不了：{error}", launcher.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match crate::hc_locate::hc_version(stdout.lines().next().unwrap_or("")) {
-        Ok(_) if output.status.success() => Ok(()),
-        _ => Err(format!(
-            "{} --version 失败（{}）：{}",
+            .spawn()?;
+        let wait = async {
+            let status = child.wait().await?;
+            out.shutdown(Shutdown::Write)?;
+            err.shutdown(Shutdown::Write)?;
+            Ok::<_, io::Error>(status)
+        };
+        let (status, _, _) = tokio::try_join!(
+            wait,
+            out_reader.read_to_end(&mut stdout),
+            err_reader.read_to_end(&mut stderr)
+        )?;
+        Ok::<_, io::Error>(status)
+    };
+    let status = tokio::time::timeout(HC_TIMEOUT, probe)
+        .await
+        .map_err(|_| format!("{} --version 超时", launcher.display()))?
+        .map_err(|error| format!("{} 执行不了：{error}", launcher.display()))?;
+    let output = String::from_utf8_lossy(&stdout);
+    if status.success() && crate::hc_locate::hc_version(output.lines().next().unwrap_or("")).is_ok()
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} --version 失败（{status}）：{}",
             launcher.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
+            String::from_utf8_lossy(&stderr).trim()
+        ))
     }
 }
 
@@ -791,9 +829,10 @@ impl HcBridge {
             #[cfg(unix)]
             match self.bind() {
                 Ok(()) => *listening = true,
-                Err(error) => {
-                    crate::diag::log("hc_bridge_unavailable", &format!("bind socket: {error}"))
-                }
+                Err(error) => crate::diag::log(
+                    "hc_bridge_unavailable",
+                    &format!("初始化 hc 启动脚本与 socket：{error}"),
+                ),
             }
         }
         listening.then_some(exe)
@@ -806,6 +845,11 @@ impl HcBridge {
         reclaim_orphan_dirs(&inner.dir);
         let _ = std::fs::remove_dir_all(&inner.dir);
         std::fs::DirBuilder::new().mode(0o700).create(&inner.dir)?;
+        let bin = inner.dir.join("bin");
+        std::fs::create_dir(&bin)?;
+        let launcher = bin.join("hc");
+        std::fs::write(&launcher, hc_launcher())?;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))?;
         let listener = tokio::net::UnixListener::bind(&inner.socket)?;
         std::fs::set_permissions(&inner.socket, std::fs::Permissions::from_mode(0o600))?;
         let weak = Arc::downgrade(inner);
@@ -836,9 +880,8 @@ impl HcBridge {
         };
         // 启动脚本准备不好、或按本会话环境执行不了（如 TMPDIR 所在文件系统禁止执行），
         // 就不起代理，会话按基础会话启动。
-        let Some(bin) = Self::launcher(&self.inner.dir) else {
-            return false;
-        };
+        let bin = self.inner.dir.join("bin");
+        #[cfg(unix)]
         if let Err(reason) = launcher_runs(&bin, &hc).await {
             crate::diag::log("hc_bridge_unavailable", &reason);
             return false;
@@ -975,32 +1018,6 @@ impl HcBridge {
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
         }
-    }
-
-    /// 私有目录里的固定 `hc` 启动脚本（见 [`hc_launcher`]），返回它所在的目录。
-    /// 先写临时名再 rename，运行中的会话不会碰上脚本缺失或写了一半的瞬间。
-    #[cfg(unix)]
-    fn launcher(dir: &Path) -> Option<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = dir.join("bin");
-        let tmp = bin.join(format!(".hc-{}", uuid::Uuid::new_v4().simple()));
-        let written = std::fs::create_dir_all(&bin)
-            .and_then(|()| std::fs::write(&tmp, hc_launcher()))
-            .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
-            .and_then(|()| std::fs::rename(&tmp, bin.join("hc")));
-        match written {
-            Ok(()) => Some(bin),
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp);
-                crate::diag::log("hc_bridge_unavailable", &format!("hc 启动脚本：{error}"));
-                None
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn launcher(_: &Path) -> Option<PathBuf> {
-        None
     }
 
     /// router 已登记会话：可以开始投递。
