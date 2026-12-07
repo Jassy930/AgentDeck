@@ -322,8 +322,10 @@ impl LiveSession {
         }
     }
 
+    /// 本地发送还在等 daemon 回执（接受或拒绝）时不能再发：新发送会顶掉那条待确认的轮次。
     pub fn can_send(&self, initial: Option<&SessionCapabilities>) -> bool {
         self.running.is_none()
+            && self.pending.is_none()
             && self.router(initial).is_some_and(|router| {
                 router.supports_messages()
                     && (self.session_id.is_some() || router.start_options(self.mode).is_ok())
@@ -465,10 +467,13 @@ impl LiveSession {
         }
     }
 
-    /// 重新读历史时调用：已完成的轮次已经写进 vendor 历史，只留还在跑的那轮。
+    /// 重新读历史时调用：已完成的轮次已经写进 vendor 历史，只留还在跑的那轮和
+    /// 还在等 daemon 回执的本地发送（被外部轮挤成“已结束”，但还没进历史）。
     /// shortcut: 进行中的轮次可能与已落盘历史重复，接入历史/live item 去重时移除此限制。
     pub fn forget_finished(&mut self) {
-        self.turns.retain(|turn| !turn.finished);
+        let pending = self.pending.clone();
+        self.turns
+            .retain(|turn| !turn.finished || Some(&turn.turn_id) == pending.as_ref());
     }
 
     /// 应用一条属于本会话的事件；返回是否需要重绘。
@@ -581,14 +586,23 @@ impl LiveSession {
                     }),
                 ..
             } => self.mode = mode,
-            ServerEvent::TurnFinished { outcome, error, .. } => {
+            ServerEvent::TurnFinished {
+                turn_id,
+                outcome,
+                error,
+                ..
+            } => {
+                self.settle_pending(Some(&turn_id));
                 self.finish_turn();
                 if outcome == TurnOutcome::Failed {
                     self.error = Some(error.map_or_else(|| "本轮失败".into(), |e| e.message));
                 }
             }
             // 旧版 daemon 的 Claude Code 终态。
-            ServerEvent::TurnComplete { .. } => self.finish_turn(),
+            ServerEvent::TurnComplete { .. } => {
+                self.settle_pending(None);
+                self.finish_turn();
+            }
             ServerEvent::SessionClosed { error, .. } => {
                 self.finish_turn();
                 self.pending = None;
@@ -603,16 +617,24 @@ impl LiveSession {
                     self.disconnected(&error.message);
                     return true;
                 }
-                // 本地发送被拒，而界面上跑的是另一轮（会话外投递的）：只撤销这次发送，
-                // 那一轮继续运行、可取消、可审批。
-                let rejected_send = error.code == "turn-already-running"
-                    && self
-                        .pending
-                        .take()
-                        .is_some_and(|pending| self.running.as_ref() != Some(&pending));
-                // 记录写失败和审批路由错误不影响正在跑的轮次。
-                if !rejected_send && !NON_TERMINAL_ERRORS.contains(&error.code.as_str()) {
-                    self.finish_turn();
+                // 记录写失败和审批路由错误不影响正在跑的轮次，也不是对本地发送的回执。
+                if !NON_TERMINAL_ERRORS.contains(&error.code.as_str()) {
+                    // 待确认的本地发送就此结束（按它自己的 ID）。若界面上跑的是另一轮
+                    // （会话外投递的），只撤销这次发送，那一轮继续运行、可取消、可审批。
+                    let pending = self.pending.take();
+                    if let Some(turn) = self
+                        .turns
+                        .iter_mut()
+                        .rev()
+                        .find(|turn| Some(&turn.turn_id) == pending.as_ref())
+                    {
+                        turn.finished = true;
+                    }
+                    let rejected_send = error.code == "turn-already-running"
+                        && pending.is_some_and(|pending| self.running.as_ref() != Some(&pending));
+                    if !rejected_send {
+                        self.finish_turn();
+                    }
                 }
                 // 没起来的会话和 daemon 已不认识的会话，下次发送重新 SessionStart。
                 if !self.started || error.code == "session-not-found" {
@@ -624,6 +646,15 @@ impl LiveSession {
             _ => return false,
         }
         true
+    }
+
+    /// 结束的就是待确认的本地发送（按 ID；没有别的轮插进来时，正在跑的就是它）：回执已到。
+    fn settle_pending(&mut self, finished: Option<&TurnId>) {
+        if self.pending.is_some()
+            && (self.pending.as_ref() == finished || self.pending == self.running)
+        {
+            self.pending = None;
+        }
     }
 
     fn finish_turn(&mut self) {
@@ -1493,6 +1524,13 @@ mod tests {
         live.apply(reply("hc-x-1", "m1", "external reply"));
         live.apply(finished(TurnOutcome::Succeeded));
         assert_eq!(live.running, None);
+        // 复审三 #1：本地回执还在途中，不能再发一条顶掉它。
+        let caps = crate::session_router::test_capabilities(AgentKind::ClaudeCode);
+        assert!(!live.can_send(Some(&caps)), "a local send is still pending");
+        assert!(
+            live.send("other".into(), Vec::new(), "/repo".into(), Some(&caps))
+                .is_none()
+        );
         assert!(live.apply(started(&local.0)));
         assert_eq!(live.running, Some(local.clone()));
         assert!(!live.can_send(None), "the accepted local turn is running");
@@ -1516,6 +1554,100 @@ mod tests {
         };
         assert_eq!(texts(turns.len() - 2), ["from hc", "external reply"]);
         assert_eq!(texts(turns.len() - 1), ["local", "local reply"]);
+    }
+
+    /// 复审三 #1：本地回执在途时从侧栏重开会话（重读历史），待确认的本地轮不能被丢掉；
+    /// daemon 随后接受它时照常恢复为活动轮。
+    #[test]
+    fn reopening_keeps_a_pending_local_send() {
+        use agentdeck_protocol::MessageOriginKind;
+        let mut live = session();
+        send(&mut live, "first");
+        let started = |turn: &str| ServerEvent::TurnStarted {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId(turn.into()),
+        };
+        let reply = |turn: &str, id: &str, text: &str| ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId(turn.into()),
+            item_id: id.into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::AssistantMessage {
+                text: text.into(),
+                meta: AgentItemMeta::default(),
+            },
+        };
+        live.apply(ServerEvent::SessionStarted {
+            session_id: SessionId("s".into()),
+            thread_id: Some(ThreadId("thread".into())),
+            agent_kind: AgentKind::ClaudeCode,
+        });
+        live.apply(started(&live.running.clone().unwrap().0));
+        live.apply(finished(TurnOutcome::Succeeded));
+        let ClientCommand::TurnStart { turn_id: local, .. } = send(&mut live, "local") else {
+            panic!("expected TurnStart");
+        };
+        // daemon 先投递并跑完了一轮外部消息，之后才处理本地 TurnStart。
+        live.apply(ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId("hc-x-1".into()),
+            item_id: "hc-x-1-user".into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::UserMessage {
+                text: "from hc".into(),
+                images: Vec::new(),
+                origin: Some(MessageOrigin {
+                    kind: MessageOriginKind::External,
+                    address: None,
+                    name: None,
+                }),
+                meta: AgentItemMeta::default(),
+            },
+        });
+        live.apply(reply("hc-x-1", "m1", "external reply"));
+        live.apply(finished(TurnOutcome::Succeeded));
+        assert_eq!(live.running, None);
+        // 复审三 #1：本地回执还在途中，不能再发一条顶掉它。
+        let caps = crate::session_router::test_capabilities(AgentKind::ClaudeCode);
+        assert!(!live.can_send(Some(&caps)), "a local send is still pending");
+        assert!(
+            live.send("other".into(), Vec::new(), "/repo".into(), Some(&caps))
+                .is_none()
+        );
+        live.forget_finished();
+        assert!(live.apply(started(&local.0)));
+        assert_eq!(live.running, Some(local.clone()));
+        assert!(!live.can_send(None), "the accepted local turn is running");
+        assert!(matches!(
+            live.cancel(),
+            Some(ClientCommand::TurnCancel { turn_id, .. }) if turn_id == local
+        ));
+        live.apply(reply(&local.0, "m2", "local reply"));
+        let turns = live.turns();
+        let texts = |i: usize| -> Vec<String> {
+            turns[i]
+                .0
+                .items
+                .iter()
+                .map(|item| match item {
+                    AgentItem::UserMessage { text, .. }
+                    | AgentItem::AssistantMessage { text, .. } => text.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        assert_eq!(
+            turns.len(),
+            1,
+            "the finished external turn is in history now"
+        );
+        assert_eq!(texts(0), ["local", "local reply"]);
     }
 
     #[test]
