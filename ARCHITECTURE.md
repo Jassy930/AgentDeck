@@ -57,7 +57,7 @@ poison 并退出 daemon。protocol v4 增加累计消息的 item identity/state/
 - `agentdeck-protocol/`：本地 IPC 协议事实源 crate。分 trunk / capabilities / vendor 三个模块，`PROTOCOL_VERSION` = 11，`protocol_schema()` 聚合本地 v11 类型。
 - `agentdeckd/src/ipc.rs`：re-export `agentdeck-protocol::*` 壳，保持 daemon 内 `crate::ipc::X` 引用不变。
 - `agentdeckd/src/agent.rs`：`Agent` trait + `AgentKind` 枚举。两个 adapter 共享的逻辑在此，不得让 adapter 相互引用。
-- `agentdeckd/src/runtime/`：`RuntimeHub`（stdin loop + stdout writer）+ `AgentRouter`（sessionId → agentKind → adapter）+ `hc_bridge`（C′ 第一阶段：本机装了 hc 时给每个 CC 会话起代理终端 `agentdeckd bridge`，经仅本用户可访问的本地 Unix socket 回连 daemon；外来消息排队到 turn 结束后作为带 `origin` 的用户轮投递，状态以 OSC 7501 镜像给 hc；这是 daemon 唯一的 listener，见 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`）。
+- `agentdeckd/src/runtime/`：`RuntimeHub`（stdin loop + stdout writer）+ `AgentRouter`（sessionId → agentKind → adapter）+ `hc_bridge`（C′ 第一阶段：本机装了 hc 时给每个 CC 会话起代理终端 `agentdeckd bridge`，经仅本用户可访问的本地 Unix socket 回连 daemon；外来消息排队到 turn 结束后包成“外部输入”交给 CC、对客户端作为带 `origin` 的用户轮，状态以 OSC 7501 镜像给 hc；这是 daemon 唯一的 listener，见 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`）。
 - `agentdeckd/src/codex/`：Codex app-server adapter。Codex vendor JSON、方法名和 schema 翻译只能留在此子模块。
 - `agentdeckd/src/claude_code/`：ClaudeCodeAdapter。`claude` CLI 子进程接入，stream-json 解析，CC 特色能力（auth / history / permission / hooks）实现在此。
 - `agentdeckd/src/record.rs`：run record 写入与脱敏，写入包含 `agent_kind` 字段。

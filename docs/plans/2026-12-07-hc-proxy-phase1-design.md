@@ -23,20 +23,22 @@ CC 子进程环境 HC_TERMINAL_ID=<代理> → 它执行的 hc send / hc run 以
 ```
 
 - **位置（N3）**：编排逻辑全部在 `agentdeckd/src/runtime/hc_bridge.rs`；CC adapter 只多读一次 `proxy_terminal(sessionId)` 注入环境变量。
-- **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（PATH；桌面启动本机 daemon 时已前置 `~/.local/bin`），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，新会话即可加入。
-- **会话启动**（lifecycle worker，`router.start_session` 之前）：只对 `claude_code` 执行
-  `hc run --bg --json --rm --no-parent --no-notify --label agentdeck.session=<id> --cwd <cwd> -- <agentdeckd> bridge --session <id> --socket <path>`，
-  去掉 `HC_TERMINAL_ID` / `HC_SCOPE`（代理不冒用 daemon 所在终端的身份，也不当它的子终端），5 秒超时。失败只记诊断，会话照常启动、不注入环境变量。
-- **事件观察**：`RuntimeHub::run` 在 writer 之前插一个 tap 任务，把每个会话事件交给 `HcBridge::observe`，再原样转给 writer；投递轮的 `TurnStarted` 之后紧跟补发一条带 `origin` 的 `UserMessage`。客户端的 `ActionDecision` 与 `TurnStart` 在 dispatch 时通知 bridge（解除 blocked、打印摘要）。
-- **结束**：`SessionClosed`（包括 daemon EOF 关闭全部会话）或启动失败时 detach：丢弃该会话的连接发送端 → socket 关闭 → bridge 退出 → `--rm` 让 hc 删除终端。daemon 被杀时内核关闭 socket，效果相同。bridge 连不上（10 秒）或 hello 的会话未知时直接退出，`hc run` 超时后晚到的终端也不会残留。socket 目录随 `HcBridge` 释放删除。
+- **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（与机器页同一套发现规则，并要求运行中的 core 握手为第 1 代且 ≥ 0.1.23，见“评审修复” #11），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，新会话即可加入。
+- **会话启动**（lifecycle worker，`router.start_session` 之前）：只对 `claude_code`，先在代理表里**预留**本次启动（带一次性凭据），再执行
+  `hc run --bg --json --rm --no-parent --no-notify --label agentdeck.session=<id> --cwd <cwd> -- <agentdeckd> bridge --session <id> --socket <path> --ticket-file <path>`，
+  去掉 `HC_TERMINAL_ID` / `HC_SCOPE`（代理不冒用 daemon 所在终端的身份，也不当它的子终端），5 秒超时；拿到地址且 bridge 已握手（再等至多 5 秒）后才登记地址、注入环境变量。任何失败只撤销本次预留（未握手的终端尽力 `hc kill`），会话照常启动。同 id 已有代理（重复启动）时不动它。`start_session` 返回后通知代理“已登记”，此后才开始投递。
+- **事件观察**：`RuntimeHub::run` 在 writer 之前插一个 tap 任务，把每个会话事件交给 `HcBridge::observe`，再原样转给 writer；投递轮的 `TurnStarted` 之后紧跟补发一条带 `origin` 的 `UserMessage`。客户端的 `ActionDecision` 在交给 owner **之后**通知代理解除 blocked，`TurnStart` 在 dispatch 时打印摘要；CC 自行撤销审批（`control_cancel_request`）由 owner 经 `hc_bridge::action_withdrawn` 旁路通知。
+- **结束**：`SessionClosed`（包括 daemon EOF 关闭全部会话）或启动失败时 detach：丢弃该会话的连接发送端 → socket 关闭 → bridge 退出 → `--rm` 让 hc 删除终端。daemon 被杀时内核关闭 socket，效果相同。bridge 连不上（10 秒）或握手被拒（会话未知、凭据不符或已有绑定）时直接退出，`hc run` 超时后晚到的终端也不会残留。socket 目录随 `HcBridge` 释放删除；被强制结束的 daemon 留下的 `agentdeck-hc-<pid>`，在下一个 daemon 首次绑定时按 pid 已不存在回收。
 
 ## bridge 子命令（代理终端里）
 
-- 连上 socket 后发 `{"hello":"<sessionId>"}`，执行 `stty raw -echo`，开启 bracketed paste（`ESC[?2004h`）。
-- 输入切分（`InputParser`，纯函数）：粘贴标记内的回车属于正文（`\r` 转 `\n`），粘贴外的回车结束一条消息；attach 进来手敲时支持退格，其他控制字符丢弃；标记被拆在两次 read 之间时等下一段。实测 hc 0.1.23 在目标开启 bracketed paste 时会包裹粘贴，回车单独到达。
-- 每条消息：本地计数 `sent += 1`，**立刻**输出 `ESC]7501;state=working:app=agentdeck ESC\`（7.7 修订 1：否则发送方白等约 5 秒并得到 `started:false`），再发 `{"message":"<原文>"}`。
-- daemon 发来的状态只有 `seen == sent` 时才采纳：防止 daemon 尚未处理新消息时发出的旧 idle 盖掉刚报的 working，让 `send --wait` 提前返回。
-- daemon 发来的 `{"print":…}` 原样打印（`\n` 转 `\r\n`），供 `hc read`：头部（会话 id、目录、投递规则）、投递轮 `› [来自 t4 ext] …`、本地输入 `› …`、助手完成消息（截 300 字）、`! 等待确认：…`、`· 本轮结束（Succeeded）`、投递失败。
+- 读出凭据文件（daemon 写在 0700 目录里，握手后删除；凭据不进 argv，因为 argv 会出现在 `hc get` / `hc ls`），连上 socket 后发 `{"hello":"<sessionId>","ticket":"<凭据>"}`，执行 `stty raw -echo`，开启 bracketed paste（`ESC[?2004h`）。
+- 输入切分（`InputParser`，纯函数）：粘贴标记内的回车属于正文（`\r` 转 `\n`，跨两次 read 的 CRLF 也只算一个换行），正文原样保留（含首行缩进），粘贴外的回车结束一条消息；attach 进来手敲时支持退格，其他控制字符丢弃；标记被拆在两次 read 之间时等下一段。实测 hc 0.1.23 在目标开启 bracketed paste 时会包裹粘贴，回车单独到达。
+- 终端输出由纯函数 `BridgeView` 决定，两个线程在同一把锁里写出：
+  - 每条消息：本地计数 `sent += 1`，**立刻**输出 `ESC]7501;state=working:app=agentdeck ESC\`（7.7 修订 1：否则发送方白等约 5 秒并得到 `started:false`），再发 `{"message":"<原文>"}`。已知 blocked 时不回执 working（否则平白多一次离开 working）。
+  - daemon 的普通状态帧只有 `seen == sent` 时才采纳：防止 daemon 尚未处理新消息时发出的旧 idle 盖掉刚报的 working。
+  - `edge` 帧（一轮结束的 idle）必须按序传达：无条件输出；若还有 daemon 没处理的消息，紧跟补一次 working。
+- daemon 发来的 `{"print":…}` 先把控制字符换成可见符号（C0 → U+2400 区控制图形、DEL → ␡、C1 → �，`\n` 转 `\r\n`）再打印，供 `hc read`；只有 bridge 自己生成状态序列：头部（会话 id、目录、投递规则）、投递轮 `› [来自 t4 ext] …`、本地输入 `› …`、助手完成消息（截 300 字）、`! 等待确认：…`、`· 本轮结束（Succeeded）`、投递失败。
 
 ## 状态机（`ProxyState`，纯函数）
 
@@ -47,10 +49,10 @@ CC 子进程环境 HC_TERMINAL_ID=<代理> → 它执行的 hc send / hc run 以
 | 其他 | `idle` |
 
 - 三类输入（7.7 修订 2）：带 `from` 的信封 → `origin.kind=agent`（地址、名字取自 `from="t4 ext"`）；不带 `from` 的 `<hc>…</hc>` → `notice`；裸文本 → `external`。
-- 投递：会话已起来（见过 `SessionStarted` / `TurnStarted`）、无运行中 turn、无待决审批、不在投递中时，从 FIFO 取一条，以 `hc-<n>` 为 turnId 调 `router.start_turn`。**交给 CC 的是原文（含信封）**，模型需要看到 `from` 才知道回给谁；界面显示去掉信封的正文。
+- 投递：会话已在 router 登记（`start_session` 已返回，或见过 `TurnStarted`）、无运行中 turn、无待决审批、不在投递中时，从 FIFO 取一条，以 `hc-<随机 8 位>-<n>` 为 turnId 调 `router.start_turn`。交给 CC 的是下节“评审修复”定义的外部输入包装（含 `from` 与回信方式）；界面显示去掉信封的正文。
 - 带首轮启动的会话先视为忙，首轮结束后才投递。
-- 投递失败：`turn-already-running`（客户端恰好抢先开了一轮）放回队首等下一次空闲；其他错误丢弃并在代理终端打印原因。不向客户端发 Error，避免误结束桌面上正在跑的那一轮。
-- **turn 对齐**：一轮结束且还有排队时，先单独上报 `idle` 再投递（随后上报 `working`），hc 的 `turn` 计数与投递一一对应。注意 working→blocked 也算离开 working，`turn` 同样会 +1；对齐只针对无审批的轮次。
+- 投递失败：`turn-already-running`（客户端恰好抢先开了一轮）放回队首，视为运行中，由那一轮真实的 `TurnFinished` 解除后再投（若回包前已观察到它结束则立刻重投）；其他错误丢弃并在代理终端打印原因。不向客户端发 Error，避免误结束桌面上正在跑的那一轮。
+- **turn 对齐**：每一轮结束都先上报 `edge` idle，再决定是否投递下一条（随后上报 `working`），hc 的 `turn` 计数与投递一一对应。注意 working→blocked 也算离开 working，`turn` 同样会 +1；对齐只针对无审批的轮次。
 - 信封不是认证（7.7 修订 4）：同用户任何进程设了 `HC_TERMINAL_ID` 都能冒名。`origin` 只表示“hc 声称的来源”，内容按不可信处理；子 agent 由 CC 经 Bash 执行 `hc run` 开启，仍经过 AgentDeck 的 Bash 审批（用户决定子 agent 可有完整权限，本阶段不另加门禁）。
 
 ### 实测：忙时 `send --wait` 的返回时机（验收 3a）
@@ -72,7 +74,7 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 - `AgentItem::UserMessage.origin: Option<MessageOrigin>`，缺省即本地输入，序列化时省略。
 - `MessageOrigin { kind: agent | notice | external, address?, name? }`，trunk 中立命名（N1），`label()` 给出界面与摘要共用的短标记（“来自 t4 ext” / “hc 通知” / “外部输入”）。
 - 兼容：v10 及以前的消息不变；旧桌面的 `AgentItem` 是 `deny_unknown_fields`，收到带 `origin` 的事件行会解析失败，按现有逻辑当作坏行跳过，后续 item 会挂到上一轮——这也是桌面要求协议版本一致才开放交互的原因。Swift 镜像的 `userMessage` 增加可缺省的 `origin`。
-- 历史回放：交给 CC 的原文带信封，`claude_code/history.rs` 回放时识别 `<hc from=…>` / `<hc>` 并还原 `origin`；裸文本回放时分不出是否经代理投递，按本地输入显示。
+- 历史回放：从不带 `origin`，保留 CC 收到的外部输入包装原文（v10 可解码）；桌面 `transcript.rs` 用 `MessageOrigin::unwrap_external` 还原来源与正文。见“评审修复” #4。
 
 ## 桌面
 
@@ -86,7 +88,7 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 
 ## 验收
 
-- 纯函数单测（CI 唯一覆盖）：`runtime::hc_bridge::tests`（信封三类、粘贴切分、立即投递带 origin、忙时排队与 turn 对齐、blocked 的 permission/question、投递失败重排）、`claude_code::history` 回放 origin、`terminals` 排除代理终端、桌面 `live` / `transcript` 来源轮次与标记、协议 schema 快照、Swift `MessageOrigin` 编解码。
+- 纯函数单测：`runtime::hc_bridge::tests`（信封三类、粘贴切分、立即投递带 origin、忙时排队与 turn 对齐、blocked 的 permission/question、投递失败重排）、`claude_code::history` 回放 origin、`terminals` 排除代理终端、桌面 `live` / `transcript` 来源轮次与标记、协议 schema 快照、Swift `MessageOrigin` 编解码。
 - 离线端到端 `agentdeckd/tests/hc_bridge.rs`（真实 daemon + fake `claude` + 临时 `HC_SESSION`/XDG，动手前确认 core 为空；没装 hc 时跳过）：
   1. 外部 agent `hc send` → `TurnStarted(hc-1)` 后紧跟带 `origin` 的用户消息；send 在 4 秒内返回 `started:true`。
   2. 忙时再发 → 排队，前一轮 `TurnFinished` 之后才 `TurnStarted`。
@@ -96,6 +98,7 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
   4. fake claude 用注入的 `HC_TERMINAL_ID` 执行 `hc run` → 子终端 `parent` 是代理。
   5. daemon EOF → 代理终端从 `hc ls --all` 消失，socket 目录删除。
   另加：排队投递后 hc `turn` 恰好 +2；`hc read` 能看到摘要；socket 目录 0700、socket 0600。
+- 评审修复的回归测试（fake `hc` / 真实 bridge 进程，不需要真实 hc，CI 也跑）见下节表格。
 - 启动失败不残留 `failed_session_start_leaves_no_proxy_terminal`：CC 未登录导致 `cc-not-authenticated`，已起的代理终端随 detach 退出并被删除（诊断日志有 attach/detach）。
 - 降级 `without_hc_session_runs_unchanged`（不需要 hc，CI 也跑）：PATH 里没有 hc 时会话正常、环境变量不被改写、不建 socket。
 - 未做：真实 vendor 会话探针（7.5 两条，需用户授权，另立事项）。
@@ -103,10 +106,9 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 ## 已知限制
 
 - 忙时 `send --wait` 在当前一轮结束时返回（hc 0.1.23 语义，见上）。
-- 裸文本（external）回放历史时丢来源标记。
-- 会话在 router 注册完成前到达、且投递返回 `session-not-found` 的消息会被丢弃（代理终端打印原因）。
-- CC 自行撤销审批（`control_cancel_request`）时，blocked 要到本轮结束才清。
-- daemon 被 SIGKILL 后，临时目录下的 `agentdeck-hc-<pid>` socket 目录残留（代理终端本身会退出）。
+- 修复前投递、没有外部输入包装的旧记录，回放时保留字面内容（含 hc 信封），按本地输入显示。
+- 解析到的 hc 不在 CC 的 PATH 上、或只叫 `herdr-core` 时，会话可被寻址，但 CC 里的 `hc send` 要靠它自己的 PATH 找到 hc。
+- 同账户进程不在防护范围内：凭据文件在 0700 目录里，同账户进程仍能在 bridge 握手前读到；已绑定的连接不会被替换。
 - 只在 macOS 实测；Linux（dt）与 Windows（不接入，只验证可编译）未实测。
 
 ## 评审修复（2026-12-07，对应 Codex 评审 11 条必须修 + 非阻断项）
@@ -132,3 +134,34 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 
 - **取舍**：评审建议“v10 请求保持旧形状，识别到 v11 请求方再返回结构化 `origin`”。`HistoryRequest` 是 `deny_unknown_fields`，给 `Read` 加协商字段会把故障换成“v11 客户端读 v10 daemon 失败”，还要把桌面已知的 daemon 版本一路传到历史请求。本次改为：**历史回放从不带 `origin`**，`UserMessage.text` 保留 CC 实际收到的包装原文；v11 客户端用协议 crate 的 `MessageOrigin::unwrap_external` 按上面的格式还原来源与正文。v10 客户端照旧能解码（看到包装原文）。代价：包装格式从此是 wire 契约，改格式要兼容旧记录。
 - 回放只认 `agentdeck-external-input` 包装（且首尾 `id` 一致），不再识别 `<hc …>` 信封：用户在桌面直接粘贴的一条 hc 消息保持字面内容、按本地输入显示；未启用代理的普通 CC 历史不受影响。没有包装的旧记录（修复前投递的）保留字面内容。
+
+### 逐条对应
+
+“修复前红”指同一份新测试在修复前的提交 `1350a06` 上运行的结果（临时 worktree，只额外放入协议 crate 的包装函数以便编译）。纯函数单测依赖新接口，无法在旧代码上编译，表中注明其复现的事件顺序。
+
+| # | 问题 | 修法 | 回归测试 | 修复前红 |
+| --- | --- | --- | --- | --- |
+| 1 | bridge 握手早于 `hc run` 返回，被当成未知会话关闭 | 先预留（带凭据）再 `hc run`；拿到地址且握手后才登记与注入；失败只撤销本次预留，未握手的终端尽力 `hc kill` | `fake_hc_handshake_before_run_returns_keeps_proxy`（fake hc 延迟 1 秒才打印地址） | 是：代理终端没有头部摘要（握手被拒，bridge 退出） |
+| 2 | 第二条连接可顶掉真代理 | 一次性凭据（文件，不进 argv）+ 首个合法握手绑定、不可替换 | `fake_hc_second_connection_cannot_replace_bound_bridge`（空、猜测、伪造凭据三次连接） | 是：冒名连接收到全部摘要与状态，它发的消息被当成用户轮投递 |
+| 3 | 模型分不出外部输入 | 先定格式（上节），统一包装后交给 CC | `fake_hc_external_input_reaches_cc_wrapped`（fake CC 回显实际收到的全文，裸文本 / 署名 / 通知三种）；协议 `tests/external_input.rs`（往返、伪造结尾、属性清洗） | 是：CC 收到的是裸文本 / 原信封 |
+| 4 | v10 客户端读含 origin 的历史失败 | 历史永不带 `origin`，保留包装原文；v11 客户端按包装还原（取舍见上节） | `history::hc_delivered_messages_replay_verbatim_without_origin`（序列化后无 `origin` 字段）；`transcript` 还原与粘贴信封保持字面 | 旧实现回放时写出 `origin`（评审已用 v10 CLI 实测退出码 3） |
+| 5 | 重复 SessionStart 拆掉现有代理 | `attach` 遇到已有同 id 代理返回“未新建”，失败分支只回滚本次新建的 | `fake_hc_duplicate_session_start_keeps_existing_proxy` | 是：第二次 `hc run` 被执行，原代理被替换 |
+| 6 | 桌面抢发被拒结束了外部轮 | 记录待 `TurnStarted` 确认的本地发送；`turn-already-running` 只撤销它 | `live::rejected_local_send_keeps_the_delivered_turn_running`（外部轮展示 + 审批到达后本地发送被拒） | 是：`running` 被清空 |
+| 7 | 摘要里的控制字符 | bridge 输出前统一把控制字符换成可见符号 | `bridge_process_orders_edges_sanitizes_text_and_respects_blocked`（含 ANSI 与伪造 OSC 7501 的日志行）；单测 `printed_text_cannot_carry_terminal_controls` | 是：伪造的 `state=idle` 原样进入终端 |
+| 8 | 第三条来信吞掉已完成轮次的 idle | daemon 每轮结束发 `edge` 帧；bridge 无条件输出并在有未处理消息时补 working | 同上 bridge 进程测试（A 运行、B 排队时 C 到达）；单测 `bridge_keeps_edge_idle_when_a_third_message_arrives`、`busy_messages_queue_and_every_finished_turn_reports_edge_idle` | 是：A 结束的 idle 被丢弃 |
+| 9 | 首条消息先到被丢；忙回包后立即重试 | `start_session` 返回后才可投递；忙回包后视为运行中，由真实 `TurnFinished` 解除 | 单测 `first_message_waits_for_registration_not_session_started`、`busy_reply_before_turn_started_waits_for_real_release`、`busy_reply_after_blocker_finished_retries_at_once`；端到端 `fake_hc_first_message_before_registration_is_delivered`（握手后立刻有粘贴） | 端到端在旧代码上因 #1 先失败（消息丢失）；两种顺序由单测分别覆盖 |
+| 10 | blocked 与实际待决审批分离 | 决定交给 owner 之后才解除；CC 撤销走旁路解除（先撤销后请求也处理）；blocked 时收信不回执 working | `fake_hc_vendor_withdrawn_request_unblocks_before_turn_ends`（CC 撤销后继续工作 1.5 秒）；单测 `withdrawn_requests_unblock_in_either_order`；bridge 进程测试的 blocked 段 | 是：撤销后一直 `blocked` 到本轮结束；blocked 时收信回执了 working |
+| 11 | 绕过发现规则与最低版本 | `terminals::hc_executable` 与机器页同一规则（daemon 侧两处共用）；`hc connect` 握手要求第 1 代且 ≥ 0.1.23，不满足记诊断、会话照常 | `fake_hc_core_discovery_and_minimum_version`（0.1.22、第 2 代、仅 Herdr 设置里的 `herdr-core`） | 是：0.1.22 也起了代理 |
+
+非阻断项：
+
+| 项 | 处理 |
+| --- | --- |
+| 保留原文缩进、跨读取 CR/LF | 已修：正文不再 `trim`（只用于判空）；解析器跨 read 记住刚转换的 CR。单测 `parser_joins_crlf_split_across_reads`、端到端 #3 用例带首行缩进 |
+| 代理 turnId 与客户端撞车 | 已修：`hc-<随机 8 位>-<n>`；单测 `client_turn_ids_do_not_collide_with_proxy_turns` |
+| 两项验收断言过宽 | 已收紧：send 耗时 < 4 秒；投递轮 `UserMessage` 必须紧跟其 `TurnStarted`（索引相邻） |
+| socket 目录回收 | 已修（低成本）：首次绑定时回收 pid 已不存在（`kill(pid,0)` 为 ESRCH）的 `agentdeck-hc-<pid>`；pid 被复用时留着，不误删 |
+| notes=false 提示 | 已修（低成本）：读 `herdr-core/config.toml`，在代理终端头部说明来源与退出通知不可用，不改用户设置 |
+| 历史误标粘贴信封 | 随 #4 解决：回放只认 AgentDeck 的包装 |
+| 容量边界 | 遗留：每会话排队正文与待写摘要仍无上限。设上限就要定义超限时告诉谁——hc 的 `send` 已返回 `started:true`，发送方收不到拒绝。留到有多方持续发信的真实场景再定（候选：队列满时代理报 blocked 让 hc 拒收） |
+| 离线门禁误连用户 hc | 新发现：发现规则会看 `~/.local/bin`，`scripts/verify-offline-tests.sh` 改为设 `AGENTDECK_HC_BRIDGE=0`；`without_hc_session_runs_unchanged` 改用临时 HOME / XDG（改前那一次运行在用户的 core 里起过一个 `--rm` 代理，随会话关闭删除，事后核对无残留） |

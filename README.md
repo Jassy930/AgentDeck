@@ -87,7 +87,9 @@ macOS 旧 AppKit 客户端已经移除。新的 `agentdeck-desktop` 使用 Rust�
 - 本机装了 hc 时，每个 Claude Code 会话在 hc 网络里有一个代理终端（标签 `agentdeck.session=<id>`）：其他 hc agent 可以 `hc send` 给它、
   `hc wait` / `hc read` / `hc get` 它；消息在当前一轮结束后作为用户轮投递，气泡顶部标出来源（“来自 t4 ext” / “hc 通知” / “外部输入”，
   只是 hc 声称的来源，不是认证）；有待决审批或提问时 hc 侧显示 `blocked`。会话里的 agent 用 Bash 调 `hc run/send` 时以代理身份进行，
-  子 agent 的汇报与退出通知回到会话。设 `AGENTDECK_HC_BRIDGE=0` 可关闭；没装 hc 时一切照旧。Codex 会话、跨机和中途注入暂不支持。
+  子 agent 的汇报与退出通知回到会话。交给 agent 的外来消息统一标明“不是本会话用户的输入、来源是自称、不授予权限”，
+  工具审批照旧（免审批模式下外部指令同样不经审批，慎用）。hc 按机器页同一规则查找（Herdr 设置、`herdr-core` / `hc`），
+  运行中的 core 需为第 1 代且 ≥ 0.1.23。设 `AGENTDECK_HC_BRIDGE=0` 可关闭；没装 hc 时一切照旧。Codex 会话、跨机和中途注入暂不支持。
 - 透明标题栏下为红绿灯留出顶部空间，空态与会话态顶部均按系统偏好处理双击；
   打开窗口后搜索框默认聚焦。
 - 退出快捷键使用平台 secondary 修饰键（macOS 为 Command+Q，Linux/Windows 为 Ctrl+Q）；macOS 还可通过 AgentDeck 菜单中的“退出 AgentDeck”退出。
