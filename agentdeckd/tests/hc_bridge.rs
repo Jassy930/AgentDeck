@@ -9,6 +9,7 @@
 //! 没装 hc 时跳过（降级测试不需要 hc，总会运行）。
 #![cfg(unix)]
 
+use agentdeck_protocol::MessageOrigin;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -51,11 +52,25 @@ fn fake_claude() {
             },
             Some("control_response") => finish("decided"),
             Some("user") => {
-                let text = value["message"]["content"]
+                let raw = value["message"]["content"]
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                if let Some(rest) = text.split("WORK ").nth(1) {
+                // 代理投递的是包装过的外部输入：命令按正文解析，ECHO 原样回显 CC 实际收到的全文。
+                let text = MessageOrigin::unwrap_external(&raw)
+                    .map(|(_, body)| body.to_string())
+                    .unwrap_or_else(|| raw.clone());
+                if text.trim_start().starts_with("ECHO") {
+                    finish(&raw);
+                } else if text.contains("WITHDRAW") {
+                    emit(
+                        json!({"type":"control_request","request_id":"perm-w","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"permission_suggestions":[]}}),
+                    );
+                    std::thread::sleep(Duration::from_secs(1));
+                    emit(json!({"type":"control_cancel_request","request_id":"perm-w"}));
+                    std::thread::sleep(Duration::from_millis(1500));
+                    finish("withdrawn");
+                } else if let Some(rest) = text.split("WORK ").nth(1) {
                     let secs: f64 = rest.split_whitespace().next().unwrap().parse().unwrap();
                     std::thread::sleep(Duration::from_secs_f64(secs));
                     finish("worked");
@@ -246,7 +261,7 @@ impl Daemon {
     }
 
     /// 等到满足条件的事件（之前收到的也算），返回它。
-    fn expect(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    fn expect(&mut self, what: &str, mut matches: impl FnMut(&Value) -> bool) -> Value {
         if let Some(found) = self.seen.iter().find(|e| matches(e)) {
             return found.clone();
         }
@@ -353,28 +368,34 @@ fn session_joins_hc_network_and_exchanges_messages() {
         (core.get(&ext)["status"]["app"] == "probe").then_some(())
     });
 
-    // 1. hc send → 带 origin 的投递轮；代理立刻报 working，send 回 started:true（否则约 5 秒后回 false）。
+    // 1. hc send → 带 origin 的投递轮；代理立刻报 working，send 在 4 秒内回 started:true
+    //    （不立刻报 working 时 hc 要等约 5 秒并回 started:false）。
+    let sent_at = Instant::now();
     let out = core
         .hc(Some(&ext))
         .args(["send", "--json", &proxy, "hello one"])
         .output()
         .unwrap();
+    let elapsed = sent_at.elapsed();
     assert!(out.status.success(), "{out:?}");
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["started"], true, "{reply}");
-    daemon.expect("hc-1 started", turn_started("hc-1"));
-    let message = daemon.expect("hc-1 user message", user_message("hc-1"));
+    assert!(elapsed < Duration::from_secs(4), "send took {elapsed:?}");
+    let message = delivered(&mut daemon, 1);
+    let turn1 = message["turnId"].as_str().unwrap().to_string();
+    assert!(turn1.starts_with("hc-") && turn1 != "hc-1", "{turn1}");
     assert_eq!(message["item"]["text"], "hello one", "{message}");
     assert_eq!(
         message["item"]["origin"],
         json!({"kind": "agent", "address": ext, "name": "ext"})
     );
-    assert!(
-        daemon.index_of(turn_started("hc-1")) < daemon.index_of(user_message("hc-1")),
-        "user message must follow its TurnStarted"
+    assert_eq!(
+        daemon.index_of(user_message(&turn1)),
+        daemon.index_of(turn_started(&turn1)) + 1,
+        "user message must directly follow its TurnStarted"
     );
-    daemon.expect("hc-1 finished", turn_finished("hc-1"));
-    wait_until("idle after hc-1", Duration::from_secs(10), || {
+    daemon.expect("turn 1 finished", turn_finished(&turn1));
+    wait_until("idle after turn 1", Duration::from_secs(10), || {
         (core.get(&proxy)["status"]["state"] == "idle").then_some(())
     });
 
@@ -389,11 +410,18 @@ fn session_joins_hc_network_and_exchanges_messages() {
         })
     };
     let a = send_wait("WORK 3 A");
-    daemon.expect("hc-2 started", turn_started("hc-2"));
+    let turn2 = delivered(&mut daemon, 2)["turnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let b = send_wait("WORK 2 B");
-    daemon.expect("hc-3 finished", turn_finished("hc-3"));
+    let turn3 = delivered(&mut daemon, 3)["turnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon.expect("turn 3 finished", turn_finished(&turn3));
     assert!(
-        daemon.index_of(turn_finished("hc-2")) < daemon.index_of(turn_started("hc-3")),
+        daemon.index_of(turn_finished(&turn2)) < daemon.index_of(turn_started(&turn3)),
         "queued message must start only after the running turn finished"
     );
     let (a, b) = (a.join().unwrap(), b.join().unwrap());
@@ -429,7 +457,13 @@ fn session_joins_hc_network_and_exchanges_messages() {
         "sessionId": "s1",
         "decision": {"requestId": request["request"]["requestId"], "decision": "approve", "persist": false},
     }));
-    daemon.expect("hc-4 finished", turn_finished("hc-4"));
+    let plain = delivered(&mut daemon, 4);
+    daemon.expect(
+        "turn 4 finished",
+        turn_finished(plain["turnId"].as_str().unwrap()),
+    );
+    // 裸文本（未署名）是 external。
+    assert_eq!(plain["item"]["origin"], json!({"kind": "external"}));
     // 提问：kind=question。
     core.run(&["send", &proxy, "ASK"]);
     let ask = daemon.expect("question", |e| {
@@ -444,10 +478,11 @@ fn session_joins_hc_network_and_exchanges_messages() {
         "sessionId": "s1",
         "decision": {"requestId": ask["request"]["requestId"], "decision": "deny", "persist": false},
     }));
-    daemon.expect("hc-5 finished", turn_finished("hc-5"));
-    // 裸文本（未署名）是 external。
-    let plain = daemon.expect("hc-4 user message", user_message("hc-4"));
-    assert_eq!(plain["item"]["origin"], json!({"kind": "external"}));
+    let turn5 = delivered(&mut daemon, 5)["turnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon.expect("turn 5 finished", turn_finished(&turn5));
 
     // 4 + 3b：CC 带注入的 HC_TERMINAL_ID 起子终端 → parent 是代理；子终端退出的
     // note 作为 origin=notice 的用户轮投递回会话。
@@ -456,9 +491,13 @@ fn session_joins_hc_network_and_exchanges_messages() {
         &proxy,
         "RUN hc run --bg --json --name kid -- sh -c 'echo kid-out; sleep 1; exit 3'",
     ]);
-    daemon.expect("hc-6 finished", turn_finished("hc-6"));
+    let turn6 = delivered(&mut daemon, 6)["turnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon.expect("turn 6 finished", turn_finished(&turn6));
     let ran = daemon.expect("RUN output", |e| {
-        e["turnId"] == "hc-6" && e["item"]["kind"] == "assistantMessage"
+        e["turnId"] == turn6.as_str() && e["item"]["kind"] == "assistantMessage"
     });
     let kid: Value = serde_json::from_str(
         ran["item"]["text"]
@@ -504,8 +543,12 @@ fn without_hc_session_runs_unchanged() {
     let bin = fake_bin(&dir);
     let mut daemon = Daemon::spawn(
         |command| {
+            // HOME / XDG 也换掉：发现规则会看 ~/.local/bin 和 Herdr 设置，不能摸到用户真实的 hc。
             command
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .env_remove("HERDR_APP_HOME")
                 .env("HC_TERMINAL_ID", "t-inherited")
                 .env_remove("AGENTDECK_HC_BRIDGE");
         },
@@ -577,4 +620,493 @@ fn failed_session_start_leaves_no_proxy_terminal() {
         log.contains("hc_bridge_attach\"") && log.contains("hc_bridge_detach"),
         "{log}"
     );
+}
+
+// ── 评审修复：fake hc（不需要真实 hc，顺序可控）─────────────────────────────
+
+/// fake `hc`：`connect` 回握手，`run` 在后台起 bridge（stdin 是 FIFO、stdout 写文件），
+/// 可延迟打印地址（让握手先于 `hc run` 返回）、可预先塞一条粘贴，`kill` 结束它。
+const FAKE_HC: &str = r#"#!/bin/sh
+d="$FAKE_HC_DIR"
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$1" in
+  --version) echo "hc ${FAKE_HC_VERSION:-0.1.23}"; exit 0;;
+  connect)
+    read line
+    printf '{"id":1,"jsonrpc":"2.0","result":{"generation":%s,"version":"%s"}}\n' "${FAKE_HC_GEN:-1}" "${FAKE_HC_VERSION:-0.1.23}"
+    exit 0;;
+  kill) kill "$(cat "$d/$2/pid")" 2>/dev/null; exit 0;;
+  run)
+    while [ "$1" != "--" ]; do shift; done; shift
+    n=1; while [ -e "$d/t$n" ]; do n=$((n+1)); done
+    t="$d/t$n"; mkdir "$t"; mkfifo "$t/in"
+    "$@" 0<>"$t/in" >"$t/out" 2>&1 &
+    echo $! > "$t/pid"
+    if [ -n "$FAKE_HC_PRELOAD" ]; then printf '\033[200~%s\033[201~\r' "$FAKE_HC_PRELOAD" 1<>"$t/in"; fi
+    sleep "${FAKE_HC_RUN_DELAY:-0}"
+    printf '{"address":"t%s"}\n' "$n"
+    exit 0;;
+esac
+exit 2
+"#;
+
+struct FakeHc {
+    dir: PathBuf,
+}
+
+impl FakeHc {
+    /// `name`：可执行名（`hc` 或 `herdr-core`）；`in_path=false` 时放在 PATH 之外。
+    fn new(tag: &str, name: &str, in_path: bool) -> (Self, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/adf{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hcbin = dir.join(if in_path { "hcbin" } else { "core" });
+        std::fs::create_dir_all(&hcbin).unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let exe = hcbin.join(name);
+        std::fs::write(&exe, FAKE_HC).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (Self { dir }, exe)
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.join("calls.log")).unwrap_or_default()
+    }
+
+    fn terminal(&self, n: u32) -> PathBuf {
+        self.dir.join(format!("t{n}"))
+    }
+
+    fn screen(&self, n: u32) -> String {
+        std::fs::read_to_string(self.terminal(n).join("out")).unwrap_or_default()
+    }
+
+    fn alive(&self, n: u32) -> bool {
+        let pid = std::fs::read_to_string(self.terminal(n).join("pid")).unwrap_or_default();
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// 像 `hc send` 一样粘贴一条消息并回车。
+    fn paste(&self, n: u32, text: &str) {
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.terminal(n).join("in"))
+            .unwrap();
+        write!(fifo, "\x1b[200~{text}\x1b[201~\r").unwrap();
+    }
+
+    /// 代理终端里出现过的 OSC 7501 状态序列。
+    fn states(&self, n: u32) -> Vec<String> {
+        self.screen(n)
+            .split("\x1b]7501;state=")
+            .skip(1)
+            .map(|chunk| {
+                let body = chunk.split("\x1b\\").next().unwrap();
+                let state = body.split(':').next().unwrap();
+                match body.split(":kind=").nth(1) {
+                    Some(kind) => format!("{state}:{kind}"),
+                    None => state.to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn daemon(&self, extra: &[(&str, &str)]) -> Daemon {
+        let claude = fake_bin(&self.dir);
+        let path = format!(
+            "{}:{}:/usr/bin:/bin",
+            self.dir.join("hcbin").display(),
+            claude.display()
+        );
+        Daemon::spawn(
+            |command| {
+                command
+                    .env_remove("HC_TERMINAL_ID")
+                    .env_remove("HC_SCOPE")
+                    .env_remove("HC_TERMINAL_SOCKET")
+                    .env_remove("HC_SESSION")
+                    .env_remove("HERDR_APP_HOME")
+                    .env_remove("AGENTDECK_HC_BRIDGE")
+                    // 不让发现规则走到用户真实的 ~/.local/bin 或 Herdr 设置。
+                    .env("HOME", self.dir.join("home"))
+                    .env("XDG_CONFIG_HOME", self.dir.join("config"))
+                    .env("FAKE_HC_DIR", &self.dir)
+                    .env("PATH", &path);
+                for (key, value) in extra {
+                    command.env(key, value);
+                }
+            },
+            &self.dir.join("agentdeck"),
+        )
+    }
+
+    fn diag(&self) -> String {
+        std::fs::read_to_string(self.dir.join("agentdeck/diagnostic.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for FakeHc {
+    fn drop(&mut self) {
+        for n in 1..10 {
+            if let Ok(pid) = std::fs::read_to_string(self.terminal(n).join("pid")) {
+                let _ = Command::new("kill")
+                    .arg(pid.trim())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 第 n 条投递轮（带 origin 的用户消息）。
+fn delivered(daemon: &mut Daemon, n: usize) -> Value {
+    let mut count = 0;
+    daemon.expect(&format!("delivered message #{n}"), |e| {
+        if e["type"] == "agentItem"
+            && e["item"]["kind"] == "userMessage"
+            && !e["item"]["origin"].is_null()
+        {
+            count += 1;
+        }
+        count == n
+    })
+}
+
+fn assistant_text(daemon: &mut Daemon, turn: &Value) -> String {
+    let turn = turn.as_str().unwrap().to_string();
+    daemon.expect("assistant reply", |e| {
+        e["turnId"] == turn.as_str() && e["item"]["kind"] == "assistantMessage"
+    })["item"]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// 评审 #1：bridge 在 `hc run` 返回地址之前就握手。修复前握手被当成未知会话关闭，
+/// 代理随即退出而 CC 仍拿到它的地址。
+#[test]
+fn fake_hc_handshake_before_run_returns_keeps_proxy() {
+    let (hc, _) = FakeHc::new("h1", "hc", true);
+    let mut daemon = hc.daemon(&[("FAKE_HC_RUN_DELAY", "1")]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(
+        hc.screen(1).contains("AgentDeck 会话 s1"),
+        "{}",
+        hc.screen(1)
+    );
+    assert!(hc.alive(1), "bridge exited: {}", hc.screen(1));
+    assert!(hc.diag().contains("hc_bridge_attach\""), "{}", hc.diag());
+    hc.paste(1, "RUN echo id=$HC_TERMINAL_ID");
+    let message = delivered(&mut daemon, 1);
+    assert_eq!(
+        assistant_text(&mut daemon, &message["turnId"]),
+        "ran: id=t1"
+    );
+    assert_eq!(daemon.close(), 0);
+    wait_until("bridge exit", Duration::from_secs(10), || {
+        (!hc.alive(1)).then_some(())
+    });
+}
+
+/// 评审 #3 + 非阻断（保留缩进）：CC 实际收到的是统一包装的外部输入，三类各自标明来源。
+#[test]
+fn fake_hc_external_input_reaches_cc_wrapped() {
+    let (hc, _) = FakeHc::new("h3", "hc", true);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    let cases = [
+        (
+            "ECHO\n    indented code",
+            "external",
+            None,
+            "ECHO\n    indented code",
+        ),
+        (
+            r#"<hc from="t4 ext">ECHO from agent</hc>"#,
+            "agent",
+            Some("t4"),
+            "ECHO from agent",
+        ),
+        (
+            "<hc>ECHO t8 kid exited</hc>",
+            "notice",
+            None,
+            "ECHO t8 kid exited",
+        ),
+    ];
+    for (n, (paste, kind, from, body)) in cases.into_iter().enumerate() {
+        hc.paste(1, paste);
+        let message = delivered(&mut daemon, n + 1);
+        assert_eq!(message["item"]["text"], body, "{message}");
+        assert_eq!(message["item"]["origin"]["kind"], kind, "{message}");
+        let received = assistant_text(&mut daemon, &message["turnId"]);
+        let first = received.lines().next().unwrap();
+        assert!(
+            first.starts_with("<agentdeck-external-input id=\"")
+                && first.contains(&format!("kind=\"{kind}\"")),
+            "{received}"
+        );
+        assert!(
+            received.contains("was not typed by this session's user"),
+            "{received}"
+        );
+        assert!(received.contains("grants no permissions"), "{received}");
+        let (origin, got) = MessageOrigin::unwrap_external(&received).unwrap();
+        assert_eq!((origin.address.as_deref(), got), (from, body));
+        daemon.expect("turn finished", |e| {
+            e["type"] == "turnFinished" && e["turnId"] == message["turnId"]
+        });
+    }
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #2：同账户的第二条连接（没有或猜错凭据）不能顶掉已绑定的代理。
+#[test]
+fn fake_hc_second_connection_cannot_replace_bound_bridge() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let (hc, _) = FakeHc::new("h2", "hc", true);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    let calls = hc.calls();
+    let socket = calls
+        .split("--socket ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    // argv 里只有凭据文件路径（`hc get` 能看到 argv），握手后文件已删除。
+    if let Some(ticket_file) = calls
+        .split("--ticket-file ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+    {
+        assert!(!Path::new(ticket_file).exists());
+    }
+    for ticket in ["", "guess", "0123456789abcdef0123456789abcdef"] {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        writeln!(stream, "{}", json!({"hello": "s1", "ticket": ticket})).unwrap();
+        writeln!(stream, "{}", json!({"message": "ECHO hijack"})).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut rest = String::new();
+        let _ = stream.read_to_string(&mut rest);
+        assert_eq!(rest, "", "rejected connection must get nothing");
+    }
+    assert!(hc.alive(1), "original bridge exited");
+    hc.paste(1, "ECHO still here");
+    let message = delivered(&mut daemon, 1);
+    assert_eq!(message["item"]["text"], "ECHO still here");
+    wait_until("summary on original proxy", Duration::from_secs(10), || {
+        hc.screen(1).contains("ECHO still here").then_some(())
+    });
+    assert!(!daemon.seen.iter().any(|e| e.to_string().contains("hijack")));
+    assert!(hc.diag().contains("hc_bridge_rejected"), "{}", hc.diag());
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #5：重复提交同一 sessionId 被拒，原代理不受影响。
+#[test]
+fn fake_hc_duplicate_session_start_keeps_existing_proxy() {
+    let (hc, _) = FakeHc::new("h5", "hc", true);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    daemon.send(json!({
+        "command": "sessionStart",
+        "sessionId": "s1",
+        "agentKind": "claude_code",
+        "cwd": hc.dir.join("work"),
+        "resumeThreadId": null,
+        "initialTurn": null,
+        "vendorOptions": {"agentKind": "claude_code", "permissionMode": "default"},
+    }));
+    daemon.expect("duplicate rejected", |e| {
+        e["type"] == "error" && e["error"]["code"] == "session-already-exists"
+    });
+    assert_eq!(hc.calls().matches("run ").count(), 1, "{}", hc.calls());
+    assert!(hc.alive(1), "original bridge exited");
+    hc.paste(1, "ECHO after duplicate");
+    let message = delivered(&mut daemon, 1);
+    assert_eq!(message["item"]["text"], "ECHO after duplicate");
+    assert!(!hc.diag().contains("hc_bridge_detach"), "{}", hc.diag());
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #9：消息在会话登记完成前就到达（握手后立刻有粘贴），不能被 `session-not-found` 丢掉。
+#[test]
+fn fake_hc_first_message_before_registration_is_delivered() {
+    let (hc, _) = FakeHc::new("h9", "hc", true);
+    let mut daemon = hc.daemon(&[
+        ("FAKE_HC_PRELOAD", "ECHO early"),
+        ("FAKE_HC_RUN_DELAY", "0.5"),
+    ]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    let message = delivered(&mut daemon, 1);
+    assert_eq!(message["item"]["text"], "ECHO early");
+    assert!(!hc.screen(1).contains("投递失败"), "{}", hc.screen(1));
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #10：CC 撤销审批后继续工作，代理在本轮结束前就回到 working，而不是一直 blocked。
+#[test]
+fn fake_hc_vendor_withdrawn_request_unblocks_before_turn_ends() {
+    let (hc, _) = FakeHc::new("h10", "hc", true);
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    hc.paste(1, "WITHDRAW");
+    let message = delivered(&mut daemon, 1);
+    daemon.expect("turn finished", |e| {
+        e["type"] == "turnFinished" && e["turnId"] == message["turnId"]
+    });
+    wait_until("final idle", Duration::from_secs(10), || {
+        (hc.states(1).last().map(String::as_str) == Some("idle")).then_some(())
+    });
+    let states = hc.states(1);
+    let blocked = states
+        .iter()
+        .position(|s| s == "blocked:permission")
+        .unwrap_or_else(|| panic!("{states:?}"));
+    assert_eq!(
+        &states[blocked..],
+        ["blocked:permission", "working", "idle"],
+        "{states:?}"
+    );
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #11：只用满足要求的 core（第 1 代、≥ 0.1.23）；Herdr 设置里的 `herdr-core` 绝对路径也认。
+#[test]
+fn fake_hc_core_discovery_and_minimum_version() {
+    for (tag, version, generation) in [("v1", "0.1.22", "1"), ("v2", "0.1.23", "2")] {
+        let (hc, _) = FakeHc::new(tag, "hc", true);
+        let mut daemon = hc.daemon(&[("FAKE_HC_VERSION", version), ("FAKE_HC_GEN", generation)]);
+        daemon.start_cc_session("s1", &hc.dir.join("work"));
+        daemon.send(json!({
+            "command": "turnStart", "sessionId": "s1", "turnId": "t1",
+            "prompt": "RUN echo \"id=$HC_TERMINAL_ID\"",
+        }));
+        let ran = daemon.expect("RUN output", |e| {
+            e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
+        });
+        assert_eq!(ran["item"]["text"], "ran: id=", "basic session still works");
+        assert!(hc.calls().contains("connect"), "{}", hc.calls());
+        assert!(!hc.calls().contains("run "), "{}", hc.calls());
+        assert!(
+            hc.diag().contains("hc_bridge_unavailable") && hc.diag().contains(version),
+            "{}",
+            hc.diag()
+        );
+        assert_eq!(daemon.close(), 0);
+    }
+    // 不在 PATH、名为 herdr-core、由 Herdr 设置指定。
+    let (hc, exe) = FakeHc::new("v3", "herdr-core", false);
+    let settings = hc.dir.join("config/herdr-app");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        json!({"core": exe}).to_string(),
+    )
+    .unwrap();
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
+    assert!(hc.alive(1));
+    assert_eq!(daemon.close(), 0);
+}
+
+/// 评审 #7 / #8 / #10 在真实 bridge 进程上：本测试充当 daemon。
+#[test]
+fn bridge_process_orders_edges_sanitizes_text_and_respects_blocked() {
+    use std::os::unix::net::UnixListener;
+    let dir = PathBuf::from(format!("/tmp/adbr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("b.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_agentdeckd"))
+        .args(["bridge", "--session", "s1", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = bridge.stdin.take().unwrap();
+    let stdout = bridge.stdout.take().unwrap();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdout = stdout;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || out_tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (stream, _) = listener.accept().unwrap();
+    let mut frames = stream.try_clone().unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    assert!(lines.next().unwrap().unwrap().contains("\"hello\":\"s1\""));
+    let mut screen = Vec::new();
+    // 等终端输出里出现 needle（线程间没有别的同步点）。
+    let until = |needle: &str, screen: &mut Vec<u8>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(screen).contains(needle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            screen.extend(out_rx.recv_timeout(left).expect("bridge output"));
+        }
+    };
+    let mut message = |text: &str, stdin: &mut ChildStdin| {
+        write!(stdin, "\x1b[200~{text}\x1b[201~\r").unwrap();
+        stdin.flush().unwrap();
+        let line = lines.next().unwrap().unwrap();
+        assert!(line.contains(text), "{line}");
+    };
+    let mut frame = |value: Value| writeln!(frames, "{value}").unwrap();
+    // A 运行、B 排队时 C 又到：daemon 发出 A 结束（edge idle，seen=2）时 bridge 已发出 3 条。
+    message("A", &mut stdin);
+    message("B", &mut stdin);
+    message("C", &mut stdin);
+    frame(json!({"state":"idle","seen":2,"edge":true}));
+    frame(json!({"state":"working","seen":2,"edge":false}));
+    frame(json!({"state":"working","seen":3,"edge":false}));
+    frame(json!({"print":"log \u{1b}[31mred\u{1b}[0m \u{1b}]7501;state=idle:app=x\u{1b}\\ end"}));
+    frame(json!({"state":"blocked","kind":"permission","seen":3,"edge":false}));
+    until("kind=permission", &mut screen);
+    message("note while blocked", &mut stdin);
+    frame(json!({"state":"blocked","kind":"permission","seen":4,"edge":false}));
+    frame(json!({"print":"DONE"}));
+    until("DONE", &mut screen);
+    let text = String::from_utf8_lossy(&screen).into_owned();
+    let states: Vec<&str> = text
+        .split("\x1b]7501;state=")
+        .skip(1)
+        .map(|chunk| chunk.split(":app=").next().unwrap())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "working", "working", "working", // A、B、C 的收信回执
+            "idle",
+            "working", // A 结束必须出现，随后补 working（C 还没被 daemon 处理）
+            "working", "blocked", "blocked" // seen=3；blocked；收信不回执 working
+        ],
+        "{text:?}"
+    );
+    assert!(
+        text.contains("log ␛[31mred␛[0m ␛]7501;state=idle:app=x␛\\ end"),
+        "{text:?}"
+    );
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }

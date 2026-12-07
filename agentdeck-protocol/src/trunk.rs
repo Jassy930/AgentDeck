@@ -179,7 +179,75 @@ impl MessageOrigin {
             MessageOriginKind::External => "外部输入".into(),
         }
     }
+
+    /// 把外部输入包成送给 agent 的正文（格式见 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`
+    /// “评审修复”）：首尾行带同一个随机 `id`，正文逐字保留；`note` 是第 2 行的单行提示。
+    /// 历史回放保留这段原文，客户端用 [`Self::unwrap_external`] 还原来源。
+    pub fn wrap_external(&self, id: &str, via: &str, note: &str, body: &str) -> String {
+        let clean = |value: &str| -> String {
+            value
+                .chars()
+                .map(|c| match c {
+                    '"' | '<' | '>' | '&' => '?',
+                    c if c.is_control() => '?',
+                    c => c,
+                })
+                .collect()
+        };
+        let kind = match self.kind {
+            MessageOriginKind::Agent => "agent",
+            MessageOriginKind::Notice => "notice",
+            MessageOriginKind::External => "external",
+        };
+        let id = clean(id);
+        let mut attrs = format!("id=\"{id}\" via=\"{}\" kind=\"{kind}\"", clean(via));
+        for (key, value) in [("from", &self.address), ("name", &self.name)] {
+            if let Some(value) = value {
+                attrs.push_str(&format!(" {key}=\"{}\"", clean(value)));
+            }
+        }
+        let note = note.replace(['\r', '\n'], " ");
+        format!(
+            "<{EXTERNAL_INPUT_TAG} {attrs}>\n{note}\n{body}\n</{EXTERNAL_INPUT_TAG} id=\"{id}\">"
+        )
+    }
+
+    /// 还原 [`Self::wrap_external`] 的结果：返回来源与正文。首尾 `id` 不一致或不是完整包装时返回 `None`。
+    pub fn unwrap_external(text: &str) -> Option<(MessageOrigin, &str)> {
+        let rest = text
+            .trim_end()
+            .strip_prefix('<')?
+            .strip_prefix(EXTERNAL_INPUT_TAG)?
+            .strip_prefix(' ')?;
+        let (attrs, rest) = rest.split_once(">\n")?;
+        let attrs = format!(" {attrs}");
+        let attr = |key: &str| -> Option<String> {
+            let needle = format!(" {key}=\"");
+            let start = attrs.find(&needle)? + needle.len();
+            let len = attrs[start..].find('"')?;
+            Some(attrs[start..start + len].to_string())
+        };
+        let id = attr("id")?;
+        let (_note, rest) = rest.split_once('\n')?;
+        let body = rest.strip_suffix(format!("</{EXTERNAL_INPUT_TAG} id=\"{id}\">").as_str())?;
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        let kind = match attr("kind")?.as_str() {
+            "agent" => MessageOriginKind::Agent,
+            "notice" => MessageOriginKind::Notice,
+            "external" => MessageOriginKind::External,
+            _ => return None,
+        };
+        let origin = MessageOrigin {
+            kind,
+            address: attr("from"),
+            name: attr("name"),
+        };
+        Some((origin, body))
+    }
 }
+
+/// 外部输入包装的标签名，见 [`MessageOrigin::wrap_external`]。
+pub const EXTERNAL_INPUT_TAG: &str = "agentdeck-external-input";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

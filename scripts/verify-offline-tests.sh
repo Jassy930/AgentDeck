@@ -46,6 +46,8 @@ run_workspace_tests() {
   local e2e_value="$2"
   local -a environment=(
     "HOME=$offline_home"
+    # 别让测试里起的 CC 会话把代理终端开到用户正在用的 hc core（hc_bridge 测试自己用隔离 core）。
+    "AGENTDECK_HC_BRIDGE=0"
     "CARGO_HOME=$cargo_home_dir"
     "RUSTUP_HOME=$rustup_home_dir"
     "PATH=$offline_bin:$PATH"
@@ -78,6 +80,8 @@ run_gated_integration_tests() {
   local e2e_value="$2"
   local -a environment=(
     "HOME=$offline_home"
+    # 别让测试里起的 CC 会话把代理终端开到用户正在用的 hc core（hc_bridge 测试自己用隔离 core）。
+    "AGENTDECK_HC_BRIDGE=0"
     "CARGO_HOME=$cargo_home_dir"
     "RUSTUP_HOME=$rustup_home_dir"
     "PATH=$offline_bin:$PATH"

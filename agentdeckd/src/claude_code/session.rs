@@ -364,6 +364,7 @@ impl Owner {
             Some("control_cancel_request") => {
                 if let Some(request_id) = request_id {
                     self.pending.remove(request_id);
+                    crate::runtime::hc_bridge::action_withdrawn(&self.session_id, request_id);
                 }
             }
             Some("control_response") => self.handle_control_response(&parsed["response"]).await,

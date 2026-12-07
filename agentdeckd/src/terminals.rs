@@ -22,8 +22,59 @@ fn failure(message: impl Into<String>) -> ProtocolError {
     }
 }
 
+/// 本机的 hc 程序，与桌面机器页（`agentdeck-desktop/src/hc_install.rs` 的 `detect`）同一套规则：
+/// Herdr 设置里的 `core` 路径优先，再按目录顺序找 `herdr-core` / `hc`（PATH，然后是常见安装目录）。
+/// 桌面那边另会读登录 shell 的 PATH；daemon 由桌面启动，继承的 PATH 已前置 `~/.local/bin`。
+pub fn hc_executable() -> Option<PathBuf> {
+    let env_path = |key: &str| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = crate::platform::home_dir().unwrap_or_default();
+    let config = env_path("HERDR_APP_HOME").unwrap_or_else(|| {
+        env_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("herdr-app")
+    });
+    let configured = std::fs::read(config.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|settings| settings["core"].as_str().map(PathBuf::from))
+        .map(|setting| match setting.strip_prefix("~") {
+            Ok(rel) => home.join(rel),
+            Err(_) => config.join(setting),
+        });
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    dirs.extend([
+        home.join(".local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".nix-profile/bin"),
+        home.join(".cargo/bin"),
+    ]);
+    #[cfg(target_os = "macos")]
+    dirs.push(home.join(".local/share/herdr-core/current/Contents/MacOS"));
+    #[cfg(windows)]
+    dirs.extend(env_path("LOCALAPPDATA").map(|p| p.join("Programs/herdr-core")));
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    configured
+        .into_iter()
+        .chain(
+            dirs.iter()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .flat_map(|dir| ["herdr-core", "hc"].map(|name| dir.join(exe(name)))),
+        )
+        .find(|path| path.is_file())
+}
+
 fn hc(args: &[&str], stdin: Stdio) -> Result<crate::process::Child, ProtocolError> {
-    let mut command = tokio::process::Command::new(crate::platform::executable("hc"));
+    let exe = hc_executable().ok_or_else(|| failure("这台机器上没有 hc"))?;
+    let mut command = tokio::process::Command::new(exe);
     command
         .args(args)
         .stdin(stdin)
@@ -35,7 +86,7 @@ fn hc(args: &[&str], stdin: Stdio) -> Result<crate::process::Child, ProtocolErro
 
 /// 当前 agent 终端；没装 hc 时为空。
 pub async fn list() -> Result<Vec<TerminalInfo>, ProtocolError> {
-    if !crate::platform::executable_available("hc") {
+    if hc_executable().is_none() {
         return Ok(Vec::new());
     }
     let result = tokio::time::timeout(HC_TIMEOUT, list_via_connect())
@@ -90,7 +141,7 @@ async fn list_via_connect() -> Result<Value, ProtocolError> {
 
 /// 一个终端当前的屏幕文本。
 pub async fn read(terminal: &str) -> Result<String, ProtocolError> {
-    if !crate::platform::executable_available("hc") {
+    if hc_executable().is_none() {
         return Err(failure("这台机器上没有 hc"));
     }
     tokio::time::timeout(HC_TIMEOUT, async {

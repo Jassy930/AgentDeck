@@ -479,15 +479,8 @@ fn user_item(raw: &str, injected: bool) -> Option<AgentItem> {
         let kind = if err.is_empty() { "output" } else { "error" };
         return context_item(kind, &[out, err].concat().join("\n"));
     }
-    // hc 代理投递的消息原样交给了 CC（含信封），回放时还原来源标记。
-    if let Some((origin, body)) = crate::runtime::hc_bridge::parse_envelope(text) {
-        return Some(AgentItem::UserMessage {
-            text: body.into(),
-            images: Vec::new(),
-            origin: Some(origin),
-            meta: AgentItemMeta::default(),
-        });
-    }
+    // hc 代理投递的外部输入保留 CC 收到的包装原文、不带 origin：v10 客户端照常解码，
+    // v11 客户端按包装还原来源（`MessageOrigin::unwrap_external`）。
     Some(typed(raw.to_string()))
 }
 
@@ -1673,25 +1666,33 @@ mod tests {
     }
 
     #[test]
-    fn hc_delivered_messages_replay_with_origin() {
-        use agentdeck_protocol::MessageOriginKind;
-        let origin = |raw: &str| match user_item(raw, false) {
-            Some(AgentItem::UserMessage { text, origin, .. }) => (text, origin.map(|o| o.kind)),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            origin(r#"<hc from="t4 ext">do it</hc>"#),
-            ("do it".into(), Some(MessageOriginKind::Agent))
+    fn hc_delivered_messages_replay_verbatim_without_origin() {
+        use agentdeck_protocol::{MessageOrigin, MessageOriginKind};
+        let wrapped = crate::runtime::hc_bridge::agent_prompt(
+            &MessageOrigin {
+                kind: MessageOriginKind::Agent,
+                address: Some("t4".into()),
+                name: Some("ext".into()),
+            },
+            "  do it",
         );
-        assert_eq!(
-            origin("<hc>t8 kid exited (exit 3)</hc>"),
-            (
-                "t8 kid exited (exit 3)".into(),
-                Some(MessageOriginKind::Notice)
-            )
-        );
-        // 裸文本回放时分不出是否经代理投递，按本地输入显示。
-        assert_eq!(origin("plain"), ("plain".into(), None));
+        // 包装原文 + 历史里粘贴的 hc 信封 + 裸文本：都原样回放、不带 origin，
+        // 序列化后没有 `origin` 字段（v10 客户端的 deny_unknown_fields 能解码）。
+        for raw in [
+            wrapped.as_str(),
+            r#"<hc from="t4 ext">pasted by the user</hc>"#,
+            "plain",
+        ] {
+            let item = user_item(raw, false).unwrap();
+            let AgentItem::UserMessage { text, origin, .. } = &item else {
+                panic!("{item:?}");
+            };
+            assert_eq!((text.as_str(), origin), (raw, &None));
+            assert!(serde_json::to_value(&item).unwrap().get("origin").is_none());
+        }
+        // v11 客户端从包装原文还原来源与正文。
+        let (origin, body) = MessageOrigin::unwrap_external(&wrapped).unwrap();
+        assert_eq!((origin.address.as_deref(), body), (Some("t4"), "  do it"));
     }
 
     #[test]

@@ -102,7 +102,7 @@ fn print_help() {
         "agentdeckd — AgentDeck daemon (v4 protocol).\n\
          \n\
          Usage: agentdeckd [OPTIONS]\n\
-                agentdeckd bridge --session <id> --socket <path>   (hc proxy terminal; internal)\n\
+                agentdeckd bridge --session <id> --socket <path> --ticket-file <path>   (hc proxy terminal; internal)\n\
          \n\
          Options:\n\
            --profile <stable|dev>    Pick Application Support directory variant.\n\
@@ -250,15 +250,16 @@ fn run_main_loop() -> std::io::Result<()> {
     })
 }
 
-/// `agentdeckd bridge --session <id> --socket <path>`：在 hc 代理终端里运行，见
+/// `agentdeckd bridge --session <id> --socket <path> --ticket-file <path>`：在 hc 代理终端里运行，见
 /// `runtime::hc_bridge`。
 fn run_bridge(args: &[String]) -> ExitCode {
-    let (mut session, mut socket) = (None, None);
+    let (mut session, mut socket, mut ticket) = (None, None, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--session" => session = it.next(),
             "--socket" => socket = it.next(),
+            "--ticket-file" => ticket = it.next(),
             _ => {}
         }
     }
@@ -268,11 +269,15 @@ fn run_bridge(args: &[String]) -> ExitCode {
     };
     #[cfg(unix)]
     {
-        agentdeckd::runtime::hc_bridge::run_bridge(session, std::path::Path::new(socket))
+        agentdeckd::runtime::hc_bridge::run_bridge(
+            session,
+            std::path::Path::new(socket),
+            ticket.map(std::path::Path::new),
+        )
     }
     #[cfg(not(unix))]
     {
-        let _ = (session, socket);
+        let _ = (session, socket, ticket);
         eprintln!("agentdeckd bridge: 当前平台不支持");
         ExitCode::from(2)
     }

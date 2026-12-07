@@ -88,6 +88,9 @@ pub struct LiveSession {
     /// 见过 SessionStarted；之前的错误说明会话没起来。
     started: bool,
     pub running: Option<TurnId>,
+    /// 本地已发出、daemon 还没用 TurnStarted 确认的那一轮。daemon 的 Error 不带 turnId，
+    /// 靠它判断 `turn-already-running` 拒的是不是本地这次发送（而不是正在跑的外部轮）。
+    pending: Option<TurnId>,
     turns: Vec<LiveTurn>,
     actions: VecDeque<ActionRequest>,
     capabilities: Option<SessionCapabilities>,
@@ -115,6 +118,7 @@ impl LiveSession {
             session_id: None,
             started: false,
             running: None,
+            pending: None,
             turns: Vec::new(),
             actions: VecDeque::new(),
             capabilities: None,
@@ -342,6 +346,7 @@ impl LiveSession {
         };
         let turn_id = TurnId(next_id("turn"));
         self.running = Some(turn_id.clone());
+        self.pending = Some(turn_id.clone());
         self.error = None;
         let (thumbnails, images): (Vec<_>, Vec<_>) = images.into_iter().unzip();
         self.turns.push(LiveTurn {
@@ -448,6 +453,7 @@ impl LiveSession {
     pub fn disconnected(&mut self, message: &str) {
         let interrupted = self.running.is_some() || !self.actions.is_empty();
         self.finish_turn();
+        self.pending = None;
         self.session_id = None;
         self.started = false;
         self.capabilities = None;
@@ -481,6 +487,12 @@ impl LiveSession {
     pub fn apply(&mut self, event: ServerEvent) -> bool {
         match event {
             ServerEvent::SessionStarted { .. } => self.started = true,
+            ServerEvent::TurnStarted { turn_id, .. } => {
+                if self.pending.as_ref() == Some(&turn_id) {
+                    self.pending = None;
+                }
+                return false;
+            }
             ServerEvent::SessionCapabilities { capabilities, .. } => {
                 self.capabilities = Some(capabilities);
             }
@@ -554,6 +566,7 @@ impl LiveSession {
             ServerEvent::TurnComplete { .. } => self.finish_turn(),
             ServerEvent::SessionClosed { error, .. } => {
                 self.finish_turn();
+                self.pending = None;
                 self.session_id = None;
                 self.capabilities = None;
                 if let Some(error) = error {
@@ -565,8 +578,15 @@ impl LiveSession {
                     self.disconnected(&error.message);
                     return true;
                 }
+                // 本地发送被拒，而界面上跑的是另一轮（会话外投递的）：只撤销这次发送，
+                // 那一轮继续运行、可取消、可审批。
+                let rejected_send = error.code == "turn-already-running"
+                    && self
+                        .pending
+                        .take()
+                        .is_some_and(|pending| self.running.as_ref() != Some(&pending));
                 // 记录写失败和审批路由错误不影响正在跑的轮次。
-                if !NON_TERMINAL_ERRORS.contains(&error.code.as_str()) {
+                if !rejected_send && !NON_TERMINAL_ERRORS.contains(&error.code.as_str()) {
                     self.finish_turn();
                 }
                 // 没起来的会话和 daemon 已不认识的会话，下次发送重新 SessionStart。
@@ -1332,6 +1352,63 @@ mod tests {
         ));
         // 本地那一轮不受影响。
         assert_eq!(turns[0].0.items.len(), 1);
+    }
+
+    /// 评审 #6：外部轮已展示后，本地抢发被拒，不能结束那一轮或清掉它的审批。
+    #[test]
+    fn rejected_local_send_keeps_the_delivered_turn_running() {
+        use agentdeck_protocol::MessageOriginKind;
+        let mut live = session();
+        send(&mut live, "first");
+        live.apply(ServerEvent::SessionStarted {
+            session_id: SessionId("s".into()),
+            thread_id: Some(ThreadId("thread".into())),
+            agent_kind: AgentKind::ClaudeCode,
+        });
+        live.apply(ServerEvent::TurnStarted {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: live.running.clone().unwrap(),
+        });
+        live.apply(finished(TurnOutcome::Succeeded));
+        // 用户点发送，命令已在路上；daemon 先投递了外部消息。
+        let ClientCommand::TurnStart { .. } = send(&mut live, "local") else {
+            panic!("expected TurnStart");
+        };
+        live.apply(ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId("hc-x-1".into()),
+            item_id: "hc-x-1-user".into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::UserMessage {
+                text: "from hc".into(),
+                images: Vec::new(),
+                origin: Some(MessageOrigin {
+                    kind: MessageOriginKind::External,
+                    address: None,
+                    name: None,
+                }),
+                meta: AgentItemMeta::default(),
+            },
+        });
+        live.apply(approval("r1"));
+        assert!(live.apply(error("turn-already-running")));
+        assert_eq!(live.running, Some(TurnId("hc-x-1".into())));
+        assert_eq!(live.action().map(|a| a.request_id.as_str()), Some("r1"));
+        assert!(matches!(
+            live.cancel(),
+            Some(ClientCommand::TurnCancel { turn_id, .. }) if turn_id.0 == "hc-x-1"
+        ));
+        assert!(live.error.is_some(), "the rejected send is reported");
+        assert!(live.decide(true, false, None).is_some());
+        // 同一错误若针对的就是本地正在跑的那一轮，照旧结束它。
+        live.apply(finished(TurnOutcome::Succeeded));
+        send(&mut live, "again");
+        live.apply(error("turn-already-running"));
+        assert_eq!(live.running, None);
     }
 
     #[test]

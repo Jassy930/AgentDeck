@@ -158,12 +158,23 @@ fn describe_clipping(item: &AgentItem, clipped: &mut Vec<(SharedString, SharedSt
                         )
                     }
                 }
-                // 会话外投递的一轮：气泡顶部标出来源（hc 声称的来源，不是认证）。
-                None => Block {
-                    images: decode_images(images),
-                    status: origin.as_ref().map(|origin| origin.label().into()),
-                    ..Block::message("你", text, false)
-                },
+                // 会话外投递的一轮：气泡顶部标出来源（hc 声称的来源，不是认证）。实时流带
+                // `origin`；历史回放保留送给 agent 的包装原文，在这里还原来源与正文。
+                None => {
+                    let unwrapped = origin
+                        .is_none()
+                        .then(|| agentdeck_protocol::MessageOrigin::unwrap_external(text))
+                        .flatten();
+                    let (origin, text) = match &unwrapped {
+                        Some((origin, body)) => (Some(origin), *body),
+                        None => (origin.as_ref(), text.as_str()),
+                    };
+                    Block {
+                        images: decode_images(images),
+                        status: origin.map(|origin| origin.label().into()),
+                        ..Block::message("你", text, false)
+                    }
+                }
             }
         }
         AgentItem::AssistantMessage { text, .. } => Block::message("助手", text, true),
@@ -1531,6 +1542,30 @@ mod tests {
         assert_eq!(delivered.label, "你");
         assert_eq!(delivered.status, Some("来自 t4 ext".into()));
         assert_eq!(typed.status, None);
+        // 历史回放：包装原文还原成来源 + 正文；粘贴的 hc 信封保持字面内容。
+        let wrapped = agentdeck_protocol::MessageOrigin {
+            kind: agentdeck_protocol::MessageOriginKind::External,
+            address: None,
+            name: None,
+        }
+        .wrap_external("abc", "hc", "note", "  body");
+        let replayed = describe(&AgentItem::UserMessage {
+            text: wrapped,
+            images: Vec::new(),
+            origin: None,
+            meta: meta(),
+        });
+        assert_eq!(replayed.status, Some("外部输入".into()));
+        assert!(
+            replayed.body.contains("body") && !replayed.body.contains("agentdeck-external-input")
+        );
+        let pasted = describe(&AgentItem::UserMessage {
+            text: "<hc from=\"t4 ext\">x</hc>".into(),
+            images: Vec::new(),
+            origin: None,
+            meta: meta(),
+        });
+        assert_eq!(pasted.status, None);
 
         let output = context("output", "Set model\nmore");
         assert_eq!(output.label, "命令输出");

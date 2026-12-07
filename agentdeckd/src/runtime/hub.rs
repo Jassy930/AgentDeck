@@ -345,10 +345,13 @@ impl RuntimeHub {
                 if is_session_retiring(retiring_sessions, &session_id).await {
                     return;
                 }
+                let request_id = decision.request_id.clone();
+                let result = self.router.submit_decision(&session_id, decision).await;
+                // 交给 owner 之后（无论成败 owner 都已不再持有这条请求）才解除代理的 blocked。
                 if let Some(bridge) = &self.hc_bridge {
-                    bridge.decided(&session_id, &decision.request_id);
+                    bridge.decided(&session_id, &request_id);
                 }
-                if let Err(error) = self.router.submit_decision(&session_id, decision).await {
+                if let Err(error) = result {
                     send_lifecycle_error(events_tx, retiring_sessions, session_id, error).await;
                 }
             }
@@ -570,11 +573,16 @@ async fn lifecycle_worker(
                 {
                     continue;
                 }
-                if let Some(bridge) = &hc_bridge {
-                    bridge.attach(&start).await;
-                }
+                // 重复的 id 由 attach 保留原代理并返回 false，失败时也就不回滚别人的代理。
+                let attached = match &hc_bridge {
+                    Some(bridge) => bridge.attach(&start).await,
+                    None => false,
+                };
                 match router.start_session(start, events_tx.clone()).await {
                     Ok(handle) => {
+                        if let Some(bridge) = &hc_bridge {
+                            bridge.registered(&session_id);
+                        }
                         supervise_session(
                             Arc::clone(&router),
                             Arc::clone(&sessions),
@@ -589,7 +597,7 @@ async fn lifecycle_worker(
                         .await;
                     }
                     Err(error) => {
-                        if let Some(bridge) = &hc_bridge {
+                        if let (Some(bridge), true) = (&hc_bridge, attached) {
                             bridge.detach(&session_id);
                         }
                         send_lifecycle_error(
