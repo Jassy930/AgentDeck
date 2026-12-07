@@ -268,9 +268,15 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 
 **需要交给 leader 跟进的现象（都没有改代码）**：
 
-1. **会话中途权限模式变成了 `bypassPermissions`**。CC 进程是以 `--permission-mode default --allow-dangerously-skip-permissions` 启动的；transcript 里首条消息和第一次 hc 通知轮的 `permissionMode` 都是 `default`，到我第三条本地消息（13:00:10Z）时变成了 `bypassPermissions`，桌面的权限下拉也变成红色“跳过权限”。这之后的工具调用都没有再弹审批。桌面切到跳过权限需要两步（`choose_mode` 先置 `bypass_armed`，再 `confirm_bypass`），我的操作只有点击输入框、粘贴、点发送和点两次“允许”，没有打开过权限下拉。两次“允许”之间有别的 agent 在自动化 Chrome、抢前台焦点，自动化点击可能被打断，但很难解释成刚好完成了两步确认。根因未查明，候选方向：daemon 或 CC 在某条路径上发出或接受了 `set_permission_mode`（用户全局 settings 是 `"defaultMode": "auto"`），以及审批决定是否带了 `setMode` 建议。建议用 daemon 侧的 `set_permission_mode` 日志复现。和 C′ 是否有关未确认，但它会让外部投递轮在跳过权限的状态下执行，**优先级高**。
-2. 第二个审批（`hc run …`）在桌面上仍显示审批卡，CC 却在约 2.5 秒后自己执行了（transcript 里 tool_result 紧跟在后面，我没有点允许），推测是 CC 的 auto 分类器放行后撤销了审批请求。这和“已知限制”里“CC 自行撤销审批后，桌面的审批卡仍在”一致，代理侧随后正确离开了 blocked。
-3. 子 claude 在新目录里会停在“信任此目录”对话框上，需要父会话用 `hc keys` 代为确认（本次由用户授权后由 CC 完成）。对 hc 子 agent 的使用说明值得补一句：开在新目录里的子 agent 要先处理信任对话框。
-4. 验收方法上的坑：`open -n` 会把调用方的环境（包括 `HC_TERMINAL_ID`）传给 app，在 hc 终端里启动 AgentDeck 做验收时要用 `env -i …` 清环境；首条 prompt 用回车发送时，输入法把一个“用”字带进了消息末尾，后来改为点“发送”按钮（属于驱动方式的问题，与应用无关）。
+1. **会话中途权限模式变成了 `bypassPermissions`（优先级高，根因未定）**。CC 以 `--permission-mode default --allow-dangerously-skip-permissions` 启动。transcript 里首条消息和第一次 hc 通知轮的 `permissionMode` 都是 `default`，到第三条本地消息（13:00:10Z）时已是 `bypassPermissions`，桌面的权限下拉也变成红色“跳过权限”。AgentDeck 的 run 记录（`runs/desktop-session-91592-1796647966913-2.jsonl`）里，`permissionModeChanged: bypassPermissions` 是第 168 行，紧跟在 `hc read t121` 那次审批之后：这张卡对应第 156 行的 actionRequest，`canPersist: true`，是本次唯一带“总是允许”按钮的卡（前两张都是 `canPersist: false`）；之后依次是该命令完成（第 164 行）和 CC 发起下一次请求（第 165 行）。中间没有别的审批决定。
+   - 线索：daemon 在 `persist=true` 时把 CC 的 `permission_suggestions` 原样作为 `updatedPermissions` 回给 CC（`agentdeckd/src/claude_code/session.rs:331`）。suggestions 里如果带 `setMode`，“总是允许”就会把会话切到对应模式。run 记录没有保存 suggestions 原文，无法核实这次的内容。
+   - 那次点击的目标是“允许”，但点完 8 秒后的截图前台是 Chrome（另一个 agent 在自动化 Chrome），点到的究竟是“允许”还是相邻的“总是允许”，没有证据能确定。桌面经下拉切到跳过权限需要两步确认，这次没有操作过下拉。
+   - 建议：复现时记录 can_use_tool 的 `permission_suggestions` 原文，分别看“允许”和“总是允许”时 CC 的模式；如果确实是 suggestions 带了 setMode，“总是允许”至少要过滤或明示模式切换。
+2. 第二张审批卡（`hc run …`，第 48 行，`canPersist: false`）在桌面上还挂着，CC 却在约 2.5 秒后执行了这条命令（transcript 里 tool_result 紧跟在后，我没有点允许）。run 记录里没有客户端决定或撤销的记录，原因**未解释**。同一会话里另外两张 Bash 卡都等了两分多钟，没有被自动放行，所以不能简单归为“CC 自行撤销”那条已知限制。代理随后正常离开了 blocked。
+3. 子 claude 在新目录里会停在“信任此目录”对话框上，需要父会话用 `hc keys` 代为确认（这次是用户授权后由 CC 完成的）。hc 子 agent 的使用说明值得补一句：开在新目录里的子 agent 要先处理信任对话框。
+4. **覆盖缺口**：13:00:10 之后，子 agent 汇报、探针 2、退出通知这几个投递轮都是在跳过权限下跑的，CC 在汇报轮里执行的 `cat` 没有弹审批。所以“外部投递轮里的工具调用仍走本会话审批”这一条**这次没有验到**。另外，`1b7fd89` 改的正是启动脚本预检、PATH 还原和脚本复用，本次结果只对 `989eee1` 成立。
+5. 验收方法上的坑：`open -n` 会把调用方的环境（包括 `HC_TERMINAL_ID`）传给 app，在 hc 终端里启动 AgentDeck 做验收时要用 `env -i …` 清环境。
+
+**本次对桌面的全部自动化操作**（供复现时对照）：点主页“本机 Claude Code +”；点项目下拉；一次坐标换算错误的点击落在 AgentDeck 窗口外（点到了后面的 Herdr 窗口底部，Herdr 被带到前台，前后两张截图里 Herdr 显示的内容不同，有没有触发操作**未确认**）；点“输入路径…”；⌘A/⌘V 粘贴工作目录并回车；点输入框、⌘A/⌘V 粘贴首条 prompt；回车一次（没有发送，原因未核实）；点“发送”（发出去的首条消息末尾多了一个“用”字，来源未核实，可能是回车经过了输入法）；点“允许”两次（第一张卡、`hc read` 卡）；点输入框、⌘A/⌘V 粘贴“信任…”并点“发送”。共 3 次 ⌘A/⌘V，没有操作过权限下拉。
 
 清理：子 agent `t121` 已结束并从 `hc ls` 消失，代理 `t120` 已移除；临时目录 `/private/tmp/t11x-cprime` 已删除。CC 的会话记录保留在 `~/.claude/projects/-private-tmp-t11x-cprime-cc-work/`（CC 原生历史，没有删）。截图附在事项上（`hc get` blocked、来自 t121 probe-kid、来自 t11x 三张）。
