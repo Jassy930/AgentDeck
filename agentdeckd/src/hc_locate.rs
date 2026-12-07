@@ -28,6 +28,7 @@ pub const HC_EXE_ENV: &str = "AGENTDECK_HC_EXE";
 pub const LAUNCHER_MARK: &str = "# agentdeck-hc-launcher";
 
 /// 登录 shell 把 PATH 写进这个变量指向的文件；shell 和 rc 的普通输出都丢掉。
+#[cfg(unix)]
 const PATH_FILE_ENV: &str = "AGENTDECK_HC_PATH_FILE";
 
 #[derive(Debug, Clone)]
