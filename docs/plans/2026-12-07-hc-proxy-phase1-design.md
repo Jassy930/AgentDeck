@@ -250,3 +250,27 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 - 门禁：`cargo fmt --check`、`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（v11）、`cargo test -p agentdeck-desktop`（126）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh` 全过；`agentdeckd --lib` 221、`hc_bridge` 24 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过（Windows 上本轮新增的未使用常量已按 unix 条件编译消除）。clippy 在本轮改动处没有新增告警。
 - 以上复验跑在 `5b79ed1`。自查补充（noclobber、夹具 HOME、lsof 不跳过）之后，在最终提交上重跑：`cargo fmt --check`、`scripts/verify-offline-tests.sh`、`hc_bridge` 24、`agentdeckd --lib` 221、`cargo test -p agentdeck-desktop` 126、`verify-agent-docs.sh`、daemon 的 Windows/Linux `cargo check --tests` 全过；真实 hc 原样 2 次通过（夹具 HOME 下），事后 core 与 `$TMPDIR` 无残留。延迟复跑没有在最终提交上再做。
 - 第一遍延迟复跑的包装日志显示延迟生效 0 次（夹具从空环境起 daemon，环境变量传不到 `hc run`），那一遍不算数；上面记录的是改由配置文件传参后的重跑。
+
+## 真实探针验收（2026-12-07，macOS，hc 0.1.23，真实 Claude Code）
+
+**构建**：master `989eee1`（合入 C′ 后、`1b7fd89` 三处边缘修复之前），`/bin/bash script/build_and_run.sh --verify` 通过后把 `dist/AgentDeck.app` 拷到临时目录，用接近 Dock 启动的最小环境启动（`env -i HOME USER LOGNAME SHELL=/bin/zsh TMPDIR PATH=/usr/bin:/bin:/usr/sbin:/sbin open -n …`）。直接 `open -n` 会把调用方的 `HC_TERMINAL_ID` 和 PATH 带进 app，不能代表用户的真实启动方式。daemon 环境里没有 `HC_*`，PATH 只有 `~/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin`；hc 由发现规则找到 `~/.local/bin/herdr-core`。`1b7fd89` 的改动没有经过真实会话验证。
+
+**会话**：在桌面主页的“本机 Claude Code +”新建会话，工作目录填 `/private/tmp/t11x-cprime/cc-work`（新建的空目录，只放了一个 `probe-note.txt`），权限选“默认”。驱动方式：用 cliclick 点击和粘贴，每次操作前按 PID 确认 AgentDeck 在前台、坐标在窗口内。首条消息发出后，daemon 起了代理 `t120`：`agent=agentdeck`，标签 `agentdeck.session=desktop-session-91592-…`，argv 为 `<bundle>/agentdeckd bridge --session … --socket $TMPDIR/agentdeck-hc-91721/bridge.sock --ticket-file …`，`parent=null`。
+
+| 核对项 | 操作 | 结果 |
+|---|---|---|
+| CC 里 `hc` 的解析 | 首条 prompt 让 CC 在 Bash 执行 `command -v hc; type -a hc; echo EXE=$AGENTDECK_HC_EXE; echo TID=$HC_TERMINAL_ID; echo "$PATH" \| tr ':' '\n' \| head -4; head -3 "$(command -v hc)"` | `command -v hc` 为 `$TMPDIR/agentdeck-hc-91721/bin/hc`，PATH 第一项是这个私有 `bin`，之后依次是 `~/.local/bin`、`/usr/bin`、`/bin`；脚本开头为 `#!/bin/sh` 和 `# agentdeck-hc-launcher`；`AGENTDECK_HC_EXE=~/.local/bin/herdr-core`，`HC_TERMINAL_ID=t120`。**通过**：CC 的 Bash 工具没有按登录 shell 重排 PATH，“已知限制”里的这一条在本机用户配置下没有出现（其他 rc 配置未覆盖） |
+| 待决审批 → blocked | 上一条 Bash 的审批卡挂着时，在我自己的终端执行 `hc get t120`，再执行 `hc send t120 "…"` | `"status":{"app":"agentdeck","kind":"permission","state":"blocked"}`；`hc read t120` 显示 `! 等待确认：Bash: command -v hc; …`；`send` 返回 `t120 is blocked (permission)`，**退出码 9**。点“允许”后继续执行。**通过** |
+| 探针 1：子 agent 汇报 | 同一条 prompt 让 CC 执行 `hc run --bg --name probe-kid --cwd … claude "只读任务：用 Read 读取 …/probe-note.txt…读完后用 Bash 执行 hc send $HC_TERMINAL_ID '探针汇报：<文件内容>'…" --allowedTools Read "Bash(hc send:*)"` | 返回 `{"address":"t121","name":"probe-kid","parent":"t120",…}`，命令里的 `$HC_TERMINAL_ID` 已展开为 `t120`。子 claude 先停在 CC 的“是否信任此目录”对话框上，hc 的阻塞通知作为 `kind="notice"` 投递，界面显示“hc 通知”气泡。CC 没有自行替它确认，而是让用户决定；我在 AgentDeck 回复“信任”后，CC 用 `hc keys t121 down`、`hc keys t121 enter` 选中了 Yes。子 agent 回信后，CC 收到 `<agentdeck-external-input … kind="agent" from="t121" name="probe-kid">`，内容为“探针汇报：暗号：琥珀色的灯塔 42”。界面显示 **“来自 t121 probe-kid”** 来源气泡，CC 复述了暗号，并另外读文件核对过。**通过** |
+| 子 agent 退出通知 | `hc kill t121` | 代理 turn 从 8 变为 9，摘要为 `› [hc 通知] t121 probe-kid exited (exit 129). Read: hc read t121`，CC 对它做了回应。**通过** |
+| 探针 2：外部派活 | 代理 idle（turn 7）时，在我自己的终端 `t11x` 执行 `hc send --if idle --wait t120 "探针2：请只用一句中文回答“三加四等于几”，不要调用任何工具。"` | 2.9 秒返回，退出码 0：`{"started":true,…,"wait":{"ended":true,"reason":"status","status":"idle","terminal":"t120","turn":8}}`。`hc read t120` 的摘要为 `› [来自 t11x] 探针2：…`、`三加四等于七。`、`· 本轮结束（Succeeded）`；界面显示“来自 t11x”气泡和回答。**通过** |
+| 关闭后无残留 | 对 AgentDeck 主进程发 SIGTERM（与构建脚本的停止方式相同） | 6 秒内 app、daemon、CC、bridge 进程全部退出；`hc get t120` 返回 `not_found`（`--rm` 已移除）；`hc ls` 里没有 `agent=agentdeck` 的终端；`$TMPDIR/agentdeck-hc-*` 不存在（启动前的基线也是空）；连 dt、s2a 的 ssh 子进程也退出了。**通过** |
+
+**需要交给 leader 跟进的现象（都没有改代码）**：
+
+1. **会话中途权限模式变成了 `bypassPermissions`**。CC 进程是以 `--permission-mode default --allow-dangerously-skip-permissions` 启动的；transcript 里首条消息和第一次 hc 通知轮的 `permissionMode` 都是 `default`，到我第三条本地消息（13:00:10Z）时变成了 `bypassPermissions`，桌面的权限下拉也变成红色“跳过权限”。这之后的工具调用都没有再弹审批。桌面切到跳过权限需要两步（`choose_mode` 先置 `bypass_armed`，再 `confirm_bypass`），我的操作只有点击输入框、粘贴、点发送和点两次“允许”，没有打开过权限下拉。两次“允许”之间有别的 agent 在自动化 Chrome、抢前台焦点，自动化点击可能被打断，但很难解释成刚好完成了两步确认。根因未查明，候选方向：daemon 或 CC 在某条路径上发出或接受了 `set_permission_mode`（用户全局 settings 是 `"defaultMode": "auto"`），以及审批决定是否带了 `setMode` 建议。建议用 daemon 侧的 `set_permission_mode` 日志复现。和 C′ 是否有关未确认，但它会让外部投递轮在跳过权限的状态下执行，**优先级高**。
+2. 第二个审批（`hc run …`）在桌面上仍显示审批卡，CC 却在约 2.5 秒后自己执行了（transcript 里 tool_result 紧跟在后面，我没有点允许），推测是 CC 的 auto 分类器放行后撤销了审批请求。这和“已知限制”里“CC 自行撤销审批后，桌面的审批卡仍在”一致，代理侧随后正确离开了 blocked。
+3. 子 claude 在新目录里会停在“信任此目录”对话框上，需要父会话用 `hc keys` 代为确认（本次由用户授权后由 CC 完成）。对 hc 子 agent 的使用说明值得补一句：开在新目录里的子 agent 要先处理信任对话框。
+4. 验收方法上的坑：`open -n` 会把调用方的环境（包括 `HC_TERMINAL_ID`）传给 app，在 hc 终端里启动 AgentDeck 做验收时要用 `env -i …` 清环境；首条 prompt 用回车发送时，输入法把一个“用”字带进了消息末尾，后来改为点“发送”按钮（属于驱动方式的问题，与应用无关）。
+
+清理：子 agent `t121` 已结束并从 `hc ls` 消失，代理 `t120` 已移除；临时目录 `/private/tmp/t11x-cprime` 已删除。CC 的会话记录保留在 `~/.claude/projects/-private-tmp-t11x-cprime-cc-work/`（CC 原生历史，没有删）。截图附在事项上（`hc get` blocked、来自 t121 probe-kid、来自 t11x 三张）。
