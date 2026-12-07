@@ -124,3 +124,79 @@ macOS arm64 使用两个独立的临时 HOME、`HC_INSTALL_DIR`、XDG 目录和 
 [adshell]: ../../agentdeck-desktop/src/shell.rs#L1483-L1522
 [adupdate]: ../../agentdeck-desktop/src/update.rs#L147-L260
 [adreadme]: ../../README.md#L139-L154
+
+## 真实验收
+
+2026-12-07，Mac（arm64）→ `ssh dt`（Linux x86_64）。**全新安装和同代低版本升级均通过 CLI 实机验收。** 两轮结束时 dt 的运行版本都是 0.1.23，本机默认 hc 网络能列出 dt 的终端。升级前后使用同一用户安装、同一条机器登记。
+
+本次构建并运行了 `550644f` 的 release bundle。机器页按钮还会调用本机 `hc connect` 做握手，本次限定本机 hc 只执行 `machine add`、`machine ls` 和 `ls`，故直接执行安装实现使用的 CLI 命令。以下记录覆盖真实安装、升级和跨机连接；机器页按钮、完整 Rust 调用链及 App 进程的局域网权限未在本次验证。Mac 工具 shell 可直接 SSH 到 dt，全程无需 `launchctl submit`。[机器页安装实现](../../agentdeck-desktop/src/hc_install/remote.rs)
+
+### 桌面构建与起始状态
+
+以下 `$work` 表示 Mac 上本次使用的 `/tmp/agentdeck-dt-hc.trKkk9Om`。输出摘录仅保留与验收有关的字段。
+
+```sh
+work=$(mktemp -d /tmp/agentdeck-dt-hc.XXXXXXXX)
+scripts/release/package.sh aarch64-apple-darwin desktop "$work"
+tar -xzf "$work/AgentDeck-aarch64-apple-darwin.tar.gz" -C "$work"
+cat "$work/AgentDeck.app/Contents/Resources/RELEASE-INFO.txt"
+"$work/AgentDeck.app/Contents/MacOS/AgentDeck" --selfcheck
+```
+
+打包输出 `Packaged desktop 0.1.6 (aarch64-apple-darwin)`，包内记载 `commit=550644f458d5194cb9afb69abc40d0a64ac93204`。启动时 macOS 输出 `sandbox_extension_issue_file_to_process failed … (Operation not permitted)`，随后桌面返回 `{"status":"ok","surface":"desktop","ui":"gpui"}`，退出码 0。
+
+| 起始检查 | 实测输出 |
+| --- | --- |
+| `ssh dt 'uname -sm; hostname; id -un'` | `Linux x86_64`、`jassy-dt`、`jassy` |
+| dt 上对 `hc` 和 `herdr-core` 分别执行 `command -v`，检查 `~/.local/bin/{hc,herdr-core}` 和 `~/.local/share/herdr-core` | 两个命令均未找到，三个路径均不存在 |
+| `ssh dt 'loginctl show-user "$USER" -p Linger'` | `Linger=yes`，测试前已启用 |
+| `hc machine ls --json`，筛选 `target == "dt"` | `[]` |
+
+### 从完全缺失安装
+
+在 Mac 执行 `hc machine add --install dt --json`，输出 `dt now has hc 0.1.23`。随后分别用 SSH 读取 dt 的程序和运行中的 core，用本机 hc 核对登记和终端。下表的 `hello` 和 `server.status` 都直接发往 dt，查询命令如下（将 `method` 依次设为这两个值）。
+
+```sh
+printf '{"jsonrpc":"2.0","id":1,"method":"%s","params":{}}\n' "$method" |
+  ssh -o BatchMode=yes dt '"$HOME/.local/bin/herdr-core" connect'
+```
+
+| 命令 | 实测输出 |
+| --- | --- |
+| `ssh dt '~/.local/bin/herdr-core --version'`；远端 `hello` | 磁盘 `hc 0.1.23`；握手 `generation=1`、`version=0.1.23`、`core.id=b38f5eb209ac4dab0513bfd717708b4a` |
+| `hc machine ls --json` | `name=dt`、`target=dt`、`session=null`（默认）、`state=connected`、`version=0.1.23`，ID 与远端握手一致 |
+| `hc ls --json`；随后在 dt 执行 `~/.local/bin/herdr-core run --bg --no-parent --rm --name agentdeck-dt-hc-probe --json -- /bin/sleep 600` | 初次列表里 dt 的终端为 `[]`；dt 创建临时终端，返回 `address=t1`、`agent=sleep`、`state=live` |
+| 在 Mac 再执行 `hc ls --json` | `{"address":"dt/t1","agent":"sleep","state":"live","name":"agentdeck-dt-hc-probe"}` |
+
+### 从同代 0.1.22 升级
+
+先在 dt 用官方安装器准备低版本。直接指向原目录时，它返回退出码 1、`kind=refused`、`hc 0.1.22 is older than this hc 0.1.23`，并提示 `--force to go back anyway`。因此用同一安装器将 0.1.22 安装到 dt 的临时目录，再用 hc 自带的更新命令替换原入口。`--force` 只用于准备低版本。
+
+```sh
+curl -fsSL --max-time 60 https://releases.herdr.dev/core/install.sh -o "$work/install.sh"
+ssh -o BatchMode=yes dt 'env -u HERDR_RELEASES_URL HC_VERSION=0.1.22 HC_INSTALL_DIR="$HOME/.local/bin" sh' < "$work/install.sh"
+
+ssh -o BatchMode=yes dt 'set -eu
+stage=$(mktemp -d "$HOME/.local/bin/.agentdeck-hc-accept.XXXXXXXX")
+trap '\''rm -r -- "$stage"'\'' EXIT
+env -u HERDR_RELEASES_URL HC_VERSION=0.1.22 HC_INSTALL_DIR="$stage" sh
+"$stage/herdr-core" --version
+"$HOME/.local/bin/herdr-core" update --from "$stage/herdr-core" --force --json' < "$work/install.sh"
+```
+
+安装器输出 `hc 0.1.22 installed into /home/jassy/.local/bin/.agentdeck-hc-accept.QvrIGCUQ/herdr-core.`，临时程序报告 `hc 0.1.22`。切换回执为 `was="hc 0.1.23"`、`now="hc 0.1.22"`、`path="/home/jassy/.local/bin/herdr-core"`、`restarted=true`。确认下表的升级前状态后，在 Mac 执行产品对已登记低版本使用的命令：
+
+```sh
+ssh -o BatchMode=yes dt "env -u HERDR_RELEASES_URL '/home/jassy/.local/bin/herdr-core' update --version 0.1.23 --json"
+# {"now":"hc 0.1.23","path":"/home/jassy/.local/bin/herdr-core","pid":1023409,"release":"0.1.23","restarted":true,"was":"hc 0.1.22"}
+```
+
+| 独立回读 | 升级前 | 升级后 |
+| --- | --- | --- |
+| dt 原入口 `--version`；远端 `hello` | 磁盘和运行均为 0.1.22，第 1 代 | 磁盘和运行均为 0.1.23，第 1 代 |
+| 在 dt 对原入口执行 `realpath`、`stat -Lc "%U:%G %a"`，再执行 `readlink ~/.local/bin/hc` | `/home/jassy/.local/bin/herdr-core`、`jassy:jassy 755`、`herdr-core` | 三项相同 |
+| 远端 `server.status` | `installed_by=null`、`live=1` | `installed_by=null`、`live=1` |
+| 本机 `hc machine ls --json` | `dt connected 0.1.22` | `dt connected 0.1.23`；两次 ID 均与首次登记一致 |
+| 本机 `hc ls --json` | 首轮已见 `dt/t1` | 同一 `dt/t1` 仍为 `live`，名称仍为 `agentdeck-dt-hc-probe` |
+
+收尾时，在 dt 执行 `~/.local/bin/herdr-core kill agentdeck-dt-hc-probe --json` 返回 `t1 was removed`（临时终端带 `--rm`）；远端 `ls --all --json` 返回 `{"hidden_finished":0,"terminals":[]}`，Mac 的 `hc ls --json` 也已无 `dt/t1`。dt 上 `find "$HOME/.local/bin" -maxdepth 1 -name ".agentdeck-hc-accept.*"` 无输出，Mac 的 `$work` 已删除。最后回读 dt 的用户安装为 `hc 0.1.23`，本机登记为 `dt connected 0.1.23`，均已保留。
