@@ -23,7 +23,7 @@ CC 子进程环境 HC_TERMINAL_ID=<代理> → 它执行的 hc send / hc run 以
 ```
 
 - **位置（N3）**：编排逻辑全部在 `agentdeckd/src/runtime/hc_bridge.rs`；CC adapter 只多读一次 `proxy_terminal(sessionId)` 注入环境变量。
-- **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（与机器页同一套发现规则，并要求运行中的 core 握手为第 1 代且 ≥ 0.1.23，见“评审修复” #11），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，新会话即可加入。
+- **启用**：`main` 调用 `HcBridge::start`（`AGENTDECK_HC_BRIDGE=0` 或非 Unix 时不接入）后注入 `RuntimeHub`；`RuntimeHub::new` 默认不接，单测与其他调用方不受影响。hc 在**每次 CC 会话启动时**探测（与机器页同一套发现规则，发现结果在 daemon 内缓存 30 秒，并要求运行中的 core 握手为第 1 代且 ≥ 0.1.23，见“评审修复” #11），首个需要代理的会话才绑定 socket——机器页装完 hc 后不必重启 daemon，最多 30 秒后的新会话即可加入。
 - **会话启动**（lifecycle worker，`router.start_session` 之前）：只对 `claude_code`，先在代理表里**预留**本次启动（带一次性凭据），再执行
   `hc run --bg --json --rm --no-parent --no-notify --label agentdeck.session=<id> --cwd <cwd> -- <agentdeckd> bridge --session <id> --socket <path> --ticket-file <path>`，
   去掉 `HC_TERMINAL_ID` / `HC_SCOPE`（代理不冒用 daemon 所在终端的身份，也不当它的子终端），5 秒超时；拿到地址且 bridge 已握手（再等至多 5 秒）后才登记地址、注入环境变量。任何失败只撤销本次预留（未握手的终端尽力 `hc kill`），会话照常启动。同 id 已有代理（重复启动）时不动它。`start_session` 返回后通知代理“已登记”，此后才开始投递。
@@ -111,7 +111,8 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 - 用户在桌面逐字粘贴一整段外部输入包装（含首尾一致的 `id`）时，历史里与真实投递无法区分，读历史时会显示为外部输入；实时视图按原文显示。
 - 同账户进程不在防护范围内：凭据文件在 0700 目录里，同账户进程仍能在 bridge 握手前读到；已绑定的连接不会被替换。
 - CC 自行撤销审批后，代理已解除 blocked，但桌面的审批卡仍在（没有中立的“请求已撤销”事件），此时点决定会得到 `cc-decision-no-route`。
-- hc 异常时会话启动最坏多等约 15 秒（core 握手探测、`hc run`、等 bridge 握手各 5 秒超时），期间占着 lifecycle worker 与会话准入锁。
+- hc 异常时会话启动最坏多等约 25 秒（发现整体 10 秒上限，core 握手探测、`hc run`、等 bridge 握手各 5 秒超时），期间占着 lifecycle worker 与会话准入锁。
+- 没装 hc 的机器上，发现结果只缓存 30 秒；桌面轮询只读终端列表时，大约每 30 秒会跑一次登录 shell 去找 hc。
 - 只在 macOS 实测；Linux（dt）与 Windows（不接入，只验证可编译）未实测。
 
 ## 评审修复（2026-12-07，对应 Codex 评审 11 条必须修 + 非阻断项）
@@ -184,14 +185,14 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 | --- | --- | --- | --- | --- |
 | 1 | 外部轮先结束、本地轮随后被接受时，桌面丢掉本地活动轮 | 每个 `LiveTurn` 记自己的 turn ID；`TurnStarted` 命中待确认的本地轮时把它恢复为活动轮（移到末尾、`running` 指回它）；回复按 turn ID 归属 | `live::local_send_accepted_after_delivered_turn_becomes_active_again`（断言 `running`、`can_send`、取消目标、两轮回复各归其轮） | 是：本地 `TurnStarted` 不被接受，`running` 为空 |
 | 2 | 撤销跨轮丢失（客户端读取暂停时，B 轮的撤销先于 A 轮结束被处理） | 拆成 `decided`（客户端决定，只移除已见请求）与 `withdrawn`（vendor 撤销，未见则记下）；记下的撤销只在对应请求到达时消费，不随轮次结束清除 | 单测 `withdrawal_survives_an_earlier_turn_finishing`、`stale_decisions_are_not_remembered` | 是：B 的请求到达后报 `blocked`。端到端“暂停读取”依赖事件通道容量与管道缓冲的配合，构造脆弱，改用单测钉住同一交错顺序 |
-| 3 | CC 用不上 daemon 选中的 hc | attach 时把选中程序以 `hc` 为名链接进私有目录 `agentdeck-hc-<pid>/bin`（临时名 + rename 原子替换），CC 启动时前置到 PATH；只有 `herdr-core` 文件名的安装也能按 `hc` 调用 | `fake_hc_core_discovery_and_minimum_version` 的 Herdr 设置用例：fake CC 执行 `hc send t9 hi`，断言 fake hc 收到调用且 `HC_TERMINAL_ID` 为代理地址 | 是：CC 里找不到 `hc`，输出为空 |
-| 4 | daemon 与机器页发现规则不一致，失效候选挡住可用的 | 新模块 `agentdeckd/src/hc_locate.rs`，桌面经 `#[path]` 引入同一份源文件（不放进中立协议 crate，也不为一个模块新建 crate）：同一候选顺序（Herdr 设置 → PATH → 登录 shell PATH → `HC_INSTALL_DIR` 与常见目录），候选须 `--version` 输出 `hc <semver>`，否则跳过；取第一个通过的，版本与代际仍由 daemon 对选中项判断。探测 stdin 置空、5 秒超时；daemon 在阻塞线程探测并缓存 30 秒（只读终端列表被轮询） | `fake_hc_discovery_skips_broken_candidates_like_machine_page`（不可执行的配置项被跳过；`HC_INSTALL_DIR`；假 `$SHELL` 打印的 PATH）；桌面 `detection_and_local_upgrade_use_the_selected_absolute_entry` 原样通过 | 是：配置项挡住 PATH 上的 hc，没起代理 |
+| 3 | CC 用不上 daemon 选中的 hc | attach 时把选中程序以 `hc` 为名链接进私有目录 `agentdeck-hc-<pid>/bin`（临时名 + rename 原子替换），CC 启动时前置到 PATH；只有 `herdr-core` 文件名的安装也能按 `hc` 调用 | `fake_hc_core_discovery_and_minimum_version` 的 Herdr 设置用例：CC 的 PATH 上另放一个留痕的诱饵 `hc`，fake CC 执行 `hc send t9 hi`，断言调用落在选中的程序上、`HC_TERMINAL_ID` 为代理地址、诱饵未被调用 | 是：调用落到诱饵上 |
+| 4 | daemon 与机器页发现规则不一致，失效候选挡住可用的 | 新模块 `agentdeckd/src/hc_locate.rs`，桌面经 `#[path]` 引入同一份源文件（不放进中立协议 crate，也不为一个模块新建 crate）：同一候选顺序（Herdr 设置 → PATH → 登录 shell PATH → `HC_INSTALL_DIR` 与常见目录），候选须 `--version` 输出 `hc <semver>`，否则跳过；取第一个通过的，版本与代际仍由 daemon 对选中项判断。探测 stdin 置空，进程退出与读完输出共用 5 秒期限（rc 文件留下的后台进程可能一直占着 stdout）；daemon 在阻塞线程探测、整体再限 10 秒，并缓存 30 秒（只读终端列表被轮询） | `fake_hc_discovery_skips_a_broken_configured_core`、`fake_hc_discovery_uses_hc_install_dir`、`fake_hc_discovery_uses_login_shell_path`；`fake_hc_hanging_login_shell_does_not_block_session_start`（登录 shell 留下占着 stdout 的后台进程）；桌面 `detection_and_local_upgrade_use_the_selected_absolute_entry` 原样通过 | 前三条在 `96e1e83` 上各自失败（没起代理）；挂起用例在只限进程退出的 `893cc3e` 上失败（会话启动被拖住） |
 | 5 | 实时本地输入被当成外部输入解包 | 解包只在读历史的入口（`daemon::restore_external_input`）；渲染只看事件里的 `origin`；格式说明补“逐字粘贴的完整包装在历史里与真实投递无法区分” | `transcript` 本地包装原文按原样显示；`daemon::history_entry_restores_wrapped_external_input` | 是：本地输入显示为“外部输入” |
 | 6 | 回信提示接受选项形式的地址 | 只认 `t<数字>[小写字母]`，可带 `<机器名>/` 前缀；其余省略回信命令 | 单测 `agent_prompt_marks_external_input_with_reply_hint`（`--help`、`-t4`、`ext`、`t4;ls` 等） | 是：`--help` 被当成地址 |
 
-顺手项：#2 的测试拆为 `fake_hc_second_connection_cannot_replace_bound_bridge`（替换防护，不依赖凭据文件；凭据文件可读时再加一次“已绑定时凭据正确也拒绝”）与 `fake_hc_ticket_stays_out_of_argv`（凭据不进 argv）；协议 README 把“旧客户端跳过新事件”限定为旧桌面（v10 CLI 以退出码 3 退出）。所有拉起 daemon 的 bridge 测试默认清掉 `SHELL` 与 `HC_INSTALL_DIR`，发现规则不会摸到用户真实的 hc。
+顺手项：#2 的测试拆为 `fake_hc_second_connection_cannot_replace_bound_bridge`（替换防护，不依赖凭据文件）与 `fake_hc_ticket_stays_out_of_argv`（凭据不进 argv；已绑定后带正确凭据的连接也被拒，凭据文件必须存在）；协议 README 把“旧客户端跳过新事件”限定为旧桌面（v10 CLI 以退出码 3 退出）。所有拉起 daemon 的 bridge 测试默认清掉 `SHELL` 与 `HC_INSTALL_DIR`，发现规则不会摸到用户真实的 hc。
 
 复审修复后复验（2026-12-07，macOS，hc 0.1.23）：
 
-- 真实 hc 互通 `session_joins_hc_network_and_exchanges_messages` 连同 `failed_session_start_leaves_no_proxy_terminal`：原样 4 次；用包装真实 hc 的脚本注入“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过。验收第 4 步新增断言：CC 里的 `hc` 解析到 daemon 私有目录的链接，且子终端经它起在代理之下（包装日志里能看到经链接发出的 `run --name kid`）。事后用户正在用的 core 里没有 `agentdeck.session` 标签的终端，也没有残留的 `agentdeck-hc-<pid>` 目录。
+- 真实 hc 互通 `session_joins_hc_network_and_exchanges_messages` 连同 `failed_session_start_leaves_no_proxy_terminal`：原样 4 次；用包装真实 hc 的脚本注入“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过。验收第 4 步新增断言：CC 里的 `hc` 解析到 daemon 私有目录的链接，且子终端经它起在代理之下（包装日志里能看到经链接发出的 `run --name kid`）。事后用户正在用的 core 里没有 `agentdeck.session` 标签的终端，`$TMPDIR` 下也没有残留的 `agentdeck-hc-<pid>` 目录。
 - 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（protocolVersion 11）、`cargo test -p agentdeck-desktop`（125）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh`、`cargo fmt --check` 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过（桌面的交叉 check 在本机卡在 ring 的 C 交叉编译，属环境限制；共用的 `hc_locate.rs` 已随 daemon 编过两个目标）。clippy 在改动处没有新增告警。本轮没动 Swift / iOS，未跑 `swift test` 与 iOS 测试。
