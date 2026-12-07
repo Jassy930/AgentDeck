@@ -6,7 +6,6 @@
 //! 否则跳过看下一个。取第一个通过的；最低版本、代际由调用方对选中项再判断，不因版本低改选别的。
 
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +14,13 @@ use semver::Version;
 
 /// `--version` 与登录 shell 探测的上限：rc 文件卡住时不拖住调用方。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 只供测试隔离：替换系统目录候选（`/opt/homebrew/bin`、`/usr/local/bin`），
+/// 让离线测试摸不到主机上装的 hc。产品不设置它。
+pub const SYSTEM_DIRS_ENV: &str = "AGENTDECK_HC_SYSTEM_DIRS";
+
+/// 登录 shell 输出里 PATH 的前一行：rc 文件自己的输出不会被当成 PATH。
+const PATH_MARKER: &str = "__AGENTDECK_HC_PATH__";
 
 #[derive(Debug, Clone)]
 pub struct Found {
@@ -52,18 +58,21 @@ pub fn find(home: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<Found> {
         return Some(found);
     }
     #[cfg(unix)]
-    if let Some(path) = env_path("SHELL")
-        .and_then(|shell| run(new(shell.as_os_str()).args(["-lc", "printenv PATH"])))
+    if let Some(path) = env_path("SHELL").and_then(|shell| login_path(&shell, new))
         && let Some(found) = in_dirs(split(OsStr::new(&path)))
     {
         return Some(found);
     }
     let mut dirs: Vec<_> = install_dir(home).into_iter().collect();
     #[cfg(unix)]
+    dirs.push(home.join(".local/bin"));
+    #[cfg(unix)]
+    dirs.extend(match std::env::var_os(SYSTEM_DIRS_ENV) {
+        Some(dirs) => split(&dirs),
+        None => vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()],
+    });
+    #[cfg(unix)]
     dirs.extend([
-        home.join(".local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
         home.join(".local/share/mise/shims"),
         home.join(".nix-profile/bin"),
         home.join(".cargo/bin"),
@@ -81,7 +90,10 @@ pub fn inspect(path: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<Found> {
     if !path.is_file() {
         return None;
     }
-    let version = hc_version(&run(new(path.as_os_str()).arg("--version"))?).ok()?;
+    let (ok, out) = run(new(path.as_os_str()).arg("--version"))?;
+    // 正常退出才算数，此时输出已写完：取第一行（不要求以换行结尾）。
+    let line = out.lines().next().filter(|_| ok)?;
+    let version = hc_version(line).ok()?;
     Some(Found { path, version })
 }
 
@@ -125,37 +137,67 @@ fn configured_core(config: &Path, home: &Path) -> Option<PathBuf> {
     })
 }
 
-/// 跑一条探测命令：stdin 置空，退出与读完输出都受同一期限约束（rc 文件留下的后台进程
-/// 可能一直占着 stdout）；成功时返回去掉首尾空白的 stdout。
-fn run(command: &mut Command) -> Option<String> {
-    let mut child = command
+/// 登录 shell 的 PATH：取标记行之后那一整行。shell 超时被杀、或 rc 文件留下的后台进程
+/// 还占着输出时，已经打印出来的 PATH 照样能用。
+#[cfg(unix)]
+fn login_path(shell: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<String> {
+    let script = format!("echo {PATH_MARKER}; printenv PATH");
+    let (_, out) = run(new(shell.as_os_str()).arg("-lc").arg(script))?;
+    let mut lines = complete_lines(&out).skip_while(|line| *line != PATH_MARKER);
+    lines.next()?;
+    lines
+        .next()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+}
+
+/// 以换行结束的完整行（去掉行尾 `\r\n` / `\n`）；最后一段没写完的不算。
+fn complete_lines(out: &str) -> impl Iterator<Item = &str> {
+    out.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// 跑一条探测命令，期限内等它退出；返回（是否成功退出, 期间写出的 stdout）。
+/// stdout 写进临时文件而不是管道：rc 文件留下的后台进程可能一直占着它，管道等不到 EOF；
+/// 文件随时可读、读完即删，不留读取线程和 fd。
+fn run(command: &mut Command) -> Option<(bool, String)> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "agentdeck-hc-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path).ok()?;
+    let spawned = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(file)
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    // ponytail: 读不到 EOF 时这个线程会留到占着管道的进程退出为止；只在超时路径上发生。
-    std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        let _ = tx.send(out);
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        .spawn();
+    // 子进程已继承输出文件；换掉命令里那份，本进程不再持有它。
+    command.stdout(Stdio::null());
+    let result = spawned.ok().map(|mut child| {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
             }
-        }
-    };
-    let out = rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?;
-    status.success().then(|| out.trim().to_owned())
+        };
+        (ok, std::fs::read_to_string(&path).unwrap_or_default())
+    });
+    let _ = std::fs::remove_file(&path);
+    result
 }
