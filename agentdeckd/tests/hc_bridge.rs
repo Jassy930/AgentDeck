@@ -817,7 +817,13 @@ impl Drop for FakeHc {
                     .status();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // 被杀的 bridge 等进程退出前可能还在动目录，负载高时一次删不干净：重试几次。
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
