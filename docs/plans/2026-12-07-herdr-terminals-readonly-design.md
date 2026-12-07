@@ -66,6 +66,8 @@ desktop ──(现有每机常驻连接，ssh 远端同样)──> agentdeckd �
 
 - **轮询**：每台机器一个轮询循环，上一次返回后等 3 秒再发 `TerminalList`。
   - 列表有变化才重建侧栏并重绘。
+  - 请求失败后等 30 秒再试：断线时每次请求都会重连（远端即重开 ssh），掉线机器不能按 3 秒重试。
+  - 已知：`hc connect` 会自动拉起该会话的 core，装了 hc 但从没用过的机器会因轮询多出一个常驻 core。
   - ponytail：轮询而非 `events.subscribe`。需要秒级以下的状态时，再在 daemon 里订阅事件推送。
 - **侧栏**：列表顶部加 “Herdr” 分组，每行显示 agent 图标（无法识别的 app 用终端图标）、where、机器标签和状态。
   - 状态文字：工作中（绿）、待确认（黄，blocked）、出错（红）、空闲或完成（灰）。
@@ -83,7 +85,7 @@ desktop ──(现有每机常驻连接，ssh 远端同样)──> agentdeckd �
 
 - daemon 离线测试 `agentdeckd/tests/terminals_hc.rs`：
   - 环境：临时 `HC_SESSION` 加 `/tmp` 下独立的 XDG 目录，并移除 `HC_TERMINAL_ID`、`HC_SCOPE` 和 `HC_TERMINAL_SOCKET`。
-  - 防误连：先用 `hc ls` 确认是空 core，否则中止，不碰真实 core。
+  - 防误连：先用 `hc ls` 确认是空 core，否则中止；确认之前 Drop 不发 `hc server stop`，不碰真实 core。
   - 探针终端：上报 `app=claude-code` 并打上 `alma.session` 标签。
   - 经真实 `agentdeckd` stdin 验证三项：`terminalList` 含探针及映射，`terminalRead` 含探针输出，普通 shell 不列出。
   - 没装 hc 时跳过。

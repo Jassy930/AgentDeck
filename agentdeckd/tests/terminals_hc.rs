@@ -12,6 +12,9 @@ use std::process::{Command, Stdio};
 struct TempCore {
     dir: PathBuf,
     session: String,
+    /// 确认是空的临时 core 后才置位；未置位时 Drop 不发 `server stop`，
+    /// 隔离失效连到真实 core 时不会把用户的终端停掉。
+    owned: bool,
 }
 
 impl TempCore {
@@ -46,7 +49,9 @@ impl TempCore {
 
 impl Drop for TempCore {
     fn drop(&mut self) {
-        let _ = self.hc().args(["server", "stop"]).output();
+        if self.owned {
+            let _ = self.hc().args(["server", "stop"]).output();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -82,8 +87,9 @@ fn daemon_lists_agent_terminals_and_reads_screens_from_hc() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let core = TempCore {
+    let mut core = TempCore {
         session: format!("agentdeck-test-{}", std::process::id()),
+        owned: false,
         dir,
     };
 
@@ -94,6 +100,7 @@ fn daemon_lists_agent_terminals_and_reads_screens_from_hc() {
         Some(0),
         "temporary hc core is not empty; refusing to touch a real core"
     );
+    core.owned = true;
 
     core.run(&[
         "run",

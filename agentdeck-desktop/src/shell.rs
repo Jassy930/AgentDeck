@@ -48,6 +48,8 @@ gpui::actions!(shell, [NewSession]);
 
 /// Herdr 终端列表的轮询间隔，从上一次返回后开始计时。
 const TERMINAL_POLL: Duration = Duration::from_secs(3);
+/// 取列表失败后的等待：每次请求在连接断开时都会重连（远端即重开 ssh），掉线机器不能按 3 秒重试。
+const TERMINAL_POLL_BACKOFF: Duration = Duration::from_secs(30);
 /// 结构化视图在终端工作中时每隔几次轮询重读一次历史。
 const WORKING_REREAD_POLLS: u64 = 5;
 
@@ -1698,11 +1700,15 @@ impl Shell {
                 }) else {
                     break;
                 };
+                let mut delay = TERMINAL_POLL;
                 if ready {
                     let listed = cx
                         .background_executor()
                         .spawn(async move { client.terminal_list() })
                         .await;
+                    if listed.is_err() {
+                        delay = TERMINAL_POLL_BACKOFF;
+                    }
                     if this
                         .update(cx, |shell, cx| shell.apply_terminals(id, listed, tick, cx))
                         .is_err()
@@ -1711,7 +1717,7 @@ impl Shell {
                     }
                 }
                 tick += 1;
-                cx.background_executor().timer(TERMINAL_POLL).await;
+                cx.background_executor().timer(delay).await;
             }
         })
         .detach();
@@ -1748,7 +1754,8 @@ impl Shell {
         }
         if is_open {
             let reread_history = before != after
-                || (after.as_deref() == Some("working") && tick.is_multiple_of(WORKING_REREAD_POLLS));
+                || (after.as_deref() == Some("working")
+                    && tick.is_multiple_of(WORKING_REREAD_POLLS));
             self.refresh_terminal(reread_history, cx);
         }
     }
