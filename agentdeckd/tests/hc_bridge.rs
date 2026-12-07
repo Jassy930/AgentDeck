@@ -255,7 +255,7 @@ fn system_path(data_dir: &Path) -> PathBuf {
 }
 
 impl Daemon {
-    /// 拉起 daemon：从空环境开始，只带 HOME / TMPDIR / USER / LANG，PATH 默认是夹具的系统工具。
+    /// 拉起 daemon：从空环境开始，只带 TMPDIR / USER / LANG，HOME 与 PATH 默认是夹具的。
     /// 发现规则的登录 shell、HC_INSTALL_DIR、系统目录都换成夹具可控的；万一找到了某个 hc，
     /// 它连的也是专属的 HC_SESSION、运行目录与状态目录，碰不到用户的 core。
     fn spawn(configure: impl FnOnce(&mut Command), data_dir: &Path) -> Self {
@@ -271,7 +271,9 @@ impl Daemon {
         }
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
         command.env_clear();
-        for key in ["HOME", "TMPDIR", "USER", "LOGNAME", "LANG"] {
+        // HOME 默认也是夹具的：发现规则会看 ~/.local/bin 和 Herdr 设置。
+        command.env("HOME", data_dir.join("home"));
+        for key in ["TMPDIR", "USER", "LOGNAME", "LANG"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
@@ -1449,10 +1451,12 @@ fn found_outside_path(tag: &str, via_shell: bool) {
     let core = exe.parent().unwrap().to_string_lossy().into_owned();
     let tools = hc.tools();
     let shell = hc.dir.join("login-shell");
-    // 像登录 shell 一样：rc 先输出点别的、设好 PATH，再执行 `-lc` 的命令。
+    // 像登录 shell 一样：rc 开了 noclobber、先输出点别的、设好 PATH，再执行 `-lc` 的命令。
     std::fs::write(
         &shell,
-        format!("#!/bin/sh\necho 'welcome'\nPATH='{core}:{tools}'; export PATH\neval \"$2\"\n"),
+        format!(
+            "#!/bin/sh\nset -C\necho 'welcome'\nPATH='{core}:{tools}'; export PATH\neval \"$2\"\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1584,7 +1588,11 @@ fn fake_hc_login_shell_background_output_is_not_held() {
             .success(),
         "background process must still be alive for the check"
     );
-    if let Some(output) = open_files(bg).into_iter().find(|f| f.fd == "1") {
+    let output = open_files(bg).into_iter().find(|f| f.fd == "1");
+    // macOS 自带 lsof：列不出来就是失败，不悄悄跳过。
+    #[cfg(target_os = "macos")]
+    assert!(output.is_some(), "lsof did not list fd 1 of {bg}");
+    if let Some(output) = output {
         // 复审四 #4：rc 的普通输出接空设备，后台进程以后再写也落不到探测文件上。
         assert_eq!(output.name, "/dev/null", "{output:?}");
         let held = open_files(daemon.child.id())

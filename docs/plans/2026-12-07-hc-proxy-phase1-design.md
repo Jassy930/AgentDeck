@@ -237,7 +237,15 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 - `Daemon` 夹具加了 `Drop`：断言提前失败、没走到 `close` 时也先关 stdin、最多等 10 秒，超时再杀，之后夹具才删目录（上一轮残留目录的来源：daemon 处理 EOF 时把数据目录又建回来）。
 - `AGENTDECK_HC_SYSTEM_DIRS` 只有测试夹具设置，正式构建的程序同样会读取（效果与改 PATH 或 Herdr 配置相当），源码注释与上表已写明。
 
+提交前自查补充：
+- 第 4 条改成预先建文件再让登录 shell 写之后，rc 开了 noclobber（`set -C` / `setopt noclobber`）时 `>` 写不了已存在的文件，登录 shell 的 PATH 会悄悄丢掉。改为 `>>` 追加到预先建好的空文件。`fake_hc_discovery_uses_login_shell_path` 的 rc 加了 `set -C`：用 `>` 时断言失败（没建代理），用 `>>` 时通过。
+- 登录 shell 的 PATH 文件在 shell 运行期间（最多 5 秒）有名字，daemon 在探测中途被杀时会留在 `$TMPDIR`（0600，只含 PATH）。
+- `Daemon::spawn` 的 HOME 默认也换成夹具目录，不再继承主机 HOME（两条真实 hc 用例原先继承了它，主机的 `~/.local/bin` 和 Herdr 设置都是发现候选）。
+- 后台输出用例在 macOS 上 `lsof` 列不出 fd 1 时直接失败，不再悄悄跳过。
+
 第四次复审修复后复验（2026-12-07，macOS，hc 0.1.23）：
 
 - 真实 hc 互通（连同启动失败不残留）：原样 3 次；“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过（包装日志确认两种延迟各生效 6 次）。夹具改为从空环境启动 daemon 后，延迟参数改由包装脚本读自己的配置文件，不再经环境变量传入。事后用户的 core 里没有 `agentdeck.session` 终端，`$TMPDIR` 下没有残留的 `agentdeck-hc-<pid>`，`/private/tmp` 下没有夹具目录残留。
 - 门禁：`cargo fmt --check`、`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（v11）、`cargo test -p agentdeck-desktop`（126）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh` 全过；`agentdeckd --lib` 221、`hc_bridge` 24 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过（Windows 上本轮新增的未使用常量已按 unix 条件编译消除）。clippy 在本轮改动处没有新增告警。
+- 以上复验跑在 `5b79ed1`。自查补充（noclobber、夹具 HOME、lsof 不跳过）之后，在最终提交上重跑：`cargo fmt --check`、`scripts/verify-offline-tests.sh`、`hc_bridge` 24、`agentdeckd --lib` 221、`cargo test -p agentdeck-desktop` 126、`verify-agent-docs.sh`、daemon 的 Windows/Linux `cargo check --tests` 全过；真实 hc 原样 2 次通过（夹具 HOME 下），事后 core 与 `$TMPDIR` 无残留。延迟复跑没有在最终提交上再做。
+- 第一遍延迟复跑的包装日志显示延迟生效 0 次（夹具从空环境起 daemon，环境变量传不到 `hc run`），那一遍不算数；上面记录的是改由配置文件传参后的重跑。

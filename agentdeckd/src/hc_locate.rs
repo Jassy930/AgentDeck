@@ -165,7 +165,8 @@ fn is_launcher(path: &Path) -> bool {
 }
 
 /// 登录 shell 的 PATH。shell 与 rc 的 stdout 接空设备（rc 留下的后台进程也就写不进来），
-/// 只有 `printenv PATH` 写进一个 0600 的临时文件；shell 超时被杀时已写出的 PATH 照样能用。
+/// 只有 `printenv PATH` 追加进一个预先建好的 0600 空文件（追加：rc 开了 noclobber 时 `>`
+/// 写不了已存在的文件）；shell 超时被杀时已写出的 PATH 照样能用。
 #[cfg(unix)]
 fn login_path(shell: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<String> {
     let (file, path) = probe_file()?;
@@ -173,7 +174,7 @@ fn login_path(shell: &Path, new: &dyn Fn(&OsStr) -> Command) -> Option<String> {
     let mut command = new(shell.as_os_str());
     command
         .arg("-lc")
-        .arg(format!("printenv PATH > \"${PATH_FILE_ENV}\""))
+        .arg(format!("printenv PATH >> \"${PATH_FILE_ENV}\""))
         .env(PATH_FILE_ENV, &path)
         .stdout(Stdio::null());
     if let Some(child) = spawn(&mut command) {
