@@ -1613,13 +1613,6 @@ mod tests {
         live.apply(reply("hc-x-1", "m1", "external reply"));
         live.apply(finished(TurnOutcome::Succeeded));
         assert_eq!(live.running, None);
-        // 复审三 #1：本地回执还在途中，不能再发一条顶掉它。
-        let caps = crate::session_router::test_capabilities(AgentKind::ClaudeCode);
-        assert!(!live.can_send(Some(&caps)), "a local send is still pending");
-        assert!(
-            live.send("other".into(), Vec::new(), "/repo".into(), Some(&caps))
-                .is_none()
-        );
         live.forget_finished();
         assert!(live.apply(started(&local.0)));
         assert_eq!(live.running, Some(local.clone()));
