@@ -15,10 +15,11 @@
 当前为 v11。`AgentItem::UserMessage` 增加可缺省的 `origin: MessageOrigin`（`kind` 为 `agent` / `notice` / `external`，
 可带 `address` / `name`）：标记不是本客户端输入、而是从会话外投递进来的用户轮（hc 代理，见
 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`）。缺省即本地输入且不写出，v10 形状不变；旧客户端的
-`AgentItem` 拒绝未知字段，遇到带 `origin` 的事件行会跳过，所以交互仍要求协议一致。Swift mirror 同步。
+`AgentItem` 拒绝未知字段：旧桌面遇到带 `origin` 的事件行会跳过，v10 CLI 则会以退出码 3 退出，所以交互仍要求协议一致。Swift mirror 同步。
 `origin` 只出现在实时流。历史回放从不带它：送给 agent 的正文是 `<agentdeck-external-input id=… kind=… from=… name=…>`
-包装（首尾同一随机 `id`，第 2 行是给模型的提示），历史里保留这段原文，v10 客户端照常解码；v11 客户端用
-`MessageOrigin::unwrap_external` 还原来源与正文（格式是 wire 契约，见设计文档“评审修复”）。
+包装（首尾同一随机 `id`，第 2 行是给模型的提示），历史里保留这段原文，v10 客户端照常解码；v11 客户端只在读历史时用
+`MessageOrigin::unwrap_external` 还原来源与正文，实时流里的本地输入一律原样显示（格式是 wire 契约，见设计文档“评审修复”）。
+用户逐字粘贴的完整包装在历史里与真实投递无法区分，读历史时同样会显示为外部输入。
 
 v10 新增只读的 `ClientCommand::TerminalList` 与 `ClientCommand::TerminalRead { terminal }`：
 admin 回复分别为 `{"reply":"terminalList","terminals":[TerminalInfo…]}`（终端宿主出错时另带 `error`、列表为空）

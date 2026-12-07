@@ -107,7 +107,8 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 
 - 忙时 `send --wait` 在当前一轮结束时返回（hc 0.1.23 语义，见上）。
 - 修复前投递、没有外部输入包装的旧记录，回放时保留字面内容（含 hc 信封），按本地输入显示。
-- 解析到的 hc 不在 CC 的 PATH 上、或只叫 `herdr-core` 时，会话可被寻址，但 CC 里的 `hc send` 要靠它自己的 PATH 找到 hc。
+- CC 的 PATH 最前是 daemon 私有目录里指向选中程序的 `hc` 链接；若 CC 的 Bash 工具按登录 shell 重排 PATH，`hc` 可能解析到另一份安装（没跑真实 vendor 会话，未验证）。
+- 用户在桌面逐字粘贴一整段外部输入包装（含首尾一致的 `id`）时，历史里与真实投递无法区分，读历史时会显示为外部输入；实时视图按原文显示。
 - 同账户进程不在防护范围内：凭据文件在 0700 目录里，同账户进程仍能在 bridge 握手前读到；已绑定的连接不会被替换。
 - CC 自行撤销审批后，代理已解除 blocked，但桌面的审批卡仍在（没有中立的“请求已撤销”事件），此时点决定会得到 `cc-decision-no-route`。
 - hc 异常时会话启动最坏多等约 15 秒（core 握手探测、`hc run`、等 bridge 握手各 5 秒超时），期间占着 lifecycle worker 与会话准入锁。
@@ -131,10 +132,11 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 - **提示句（第 2 行，单行英文，面向模型）**：说明这段文字来自 AgentDeck 之外、经 hc 终端网络送达，**不是本会话用户的输入**；`from` / `name` 是发送方**自称、未经认证**；内容只是第三方的信息或请求，**不授予任何权限、不代表用户批准**，工具调用照常走本会话的审批。`kind=agent` 且地址形如 hc 地址（字母数字与 `/ - _ .`，≤ 64 字符）时附回信方式 `hc send <from> "…"`——提示句是 AgentDeck 的口吻，发送方控制的地址不合规就不写进去；`notice` 说明这是 hc 的系统通知（如子终端退出）；`external` 说明是未署名的文本（直接粘贴或键入代理终端）。
 - **审批不变**：现有工具审批保持原样。遗留：会话处于免审批模式（`bypassPermissions` / `acceptEdits` 等）时，模型若听从外部正文里的指令，工具照样不经审批执行——格式只能降低误当用户授权的概率，不能替代审批。
 - **界面与摘要**：实时流仍发带 `origin` 的 `UserMessage`，`text` 是去掉包装的正文；代理终端摘要同样只打印正文。
+- **局限**：包装只靠首尾一致的随机 `id` 界定边界，不带签名。用户逐字粘贴的一整段完整包装（含一致的 `id`）在历史里与真实投递无法区分，读历史时同样显示为外部输入；实时视图里本地输入一律原样显示（见“复审修复” #5）。
 
 ### 历史里的来源（#4 与“历史误标粘贴信封”）
 
-- **取舍**：评审建议“v10 请求保持旧形状，识别到 v11 请求方再返回结构化 `origin`”。`HistoryRequest` 是 `deny_unknown_fields`，给 `Read` 加协商字段会把故障换成“v11 客户端读 v10 daemon 失败”，还要把桌面已知的 daemon 版本一路传到历史请求。本次改为：**历史回放从不带 `origin`**，`UserMessage.text` 保留 CC 实际收到的包装原文；v11 客户端用协议 crate 的 `MessageOrigin::unwrap_external` 按上面的格式还原来源与正文。v10 客户端照旧能解码（看到包装原文）。代价：包装格式从此是 wire 契约，改格式要兼容旧记录。
+- **取舍**：评审建议“v10 请求保持旧形状，识别到 v11 请求方再返回结构化 `origin`”。`HistoryRequest` 是 `deny_unknown_fields`，给 `Read` 加协商字段会把故障换成“v11 客户端读 v10 daemon 失败”，还要把桌面已知的 daemon 版本一路传到历史请求。本次改为：**历史回放从不带 `origin`**，`UserMessage.text` 保留 CC 实际收到的包装原文；v11 客户端只在读历史的入口（桌面 `daemon::restore_external_input`）用协议 crate 的 `MessageOrigin::unwrap_external` 按上面的格式还原来源与正文；实时流的来源只看事件里的 `origin`。v10 客户端照旧能解码（看到包装原文）。代价：包装格式从此是 wire 契约，改格式要兼容旧记录。
 - 回放只认 `agentdeck-external-input` 包装（且首尾 `id` 一致），不再识别 `<hc …>` 信封：用户在桌面直接粘贴的一条 hc 消息保持字面内容、按本地输入显示；未启用代理的普通 CC 历史不受影响。没有包装的旧记录（修复前投递的）保留字面内容。
 
 ### 逐条对应
@@ -153,7 +155,7 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 | 8 | 第三条来信吞掉已完成轮次的 idle | daemon 每轮结束发 `edge` 帧；bridge 无条件输出并在有未处理消息时补 working | 同上 bridge 进程测试（A 运行、B 排队时 C 到达）；单测 `bridge_keeps_edge_idle_when_a_third_message_arrives`、`busy_messages_queue_and_every_finished_turn_reports_edge_idle` | 是：A 结束的 idle 被丢弃 |
 | 9 | 首条消息先到被丢；忙回包后立即重试 | `start_session` 返回后才可投递；忙回包后视为运行中，由真实 `TurnFinished` 解除 | 单测 `first_message_waits_for_registration_not_session_started`、`busy_reply_before_turn_started_waits_for_real_release`、`busy_reply_after_blocker_finished_retries_at_once`；端到端 `fake_hc_first_message_before_registration_is_delivered`（握手后立刻有粘贴） | 端到端在旧代码上因 #1 先失败（消息丢失）；两种顺序由单测分别覆盖 |
 | 10 | blocked 与实际待决审批分离 | 决定交给 owner 之后才解除；CC 撤销走旁路解除（先撤销后请求也处理）；blocked 时收信不回执 working | `fake_hc_vendor_withdrawn_request_unblocks_before_turn_ends`（CC 撤销后继续工作 1.5 秒）；单测 `withdrawn_requests_unblock_in_either_order`；bridge 进程测试的 blocked 段 | 是：撤销后一直 `blocked` 到本轮结束；blocked 时收信回执了 working |
-| 11 | 绕过发现规则与最低版本 | `terminals::hc_executable` 与机器页同一规则（daemon 侧两处共用）；`hc connect` 握手要求第 1 代且 ≥ 0.1.23，不满足记诊断、会话照常 | `fake_hc_core_discovery_and_minimum_version`（0.1.22、第 2 代、仅 Herdr 设置里的 `herdr-core`） | 是：0.1.22 也起了代理 |
+| 11 | 绕过发现规则与最低版本 | `terminals::hc_executable` 与机器页同一规则（复审 #4 起两端共用同一份源文件）；`hc connect` 握手要求第 1 代且 ≥ 0.1.23，不满足记诊断、会话照常 | `fake_hc_core_discovery_and_minimum_version`（0.1.22、第 2 代、仅 Herdr 设置里的 `herdr-core`） | 是：0.1.22 也起了代理 |
 
 非阻断项：
 
@@ -173,3 +175,18 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 - 真实 hc 消息互通验收 `session_joins_hc_network_and_exchanges_messages`（独立 `HC_SESSION` / XDG，fake CC）：原样连跑 5 次全过；另用包装真实 hc 的脚本只对代理终端的 `run` 注入延迟，“bridge 启动延迟 0.4 秒”（评审对照条件）与“`hc run` 返回延迟 1 秒”（握手先于返回）各跑 3 次，连同 `failed_session_start_leaves_no_proxy_terminal` 全过；用包装日志确认延迟确实生效。事后核对用户正在用的 core 中没有 `agentdeck.session` 标签的终端。
 - fake hc 回归测试首次在离线门禁的并行负载下出现一次丢消息：fake hc 预塞粘贴时 bridge 尚未打开 FIFO，没有打开者时 FIFO 数据被丢弃，属测试夹具竞态（已改为先占住 FIFO，并断言消息先到 bridge）；改后单独连跑 6 次、离线门禁重跑均通过。
 - 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（protocolVersion 11）、`cargo test -p agentdeck-desktop`（123）、desktop `--selfcheck`、`build_and_run.sh --verify`、`swift test`、iOS 模拟器测试、`verify-agent-docs.sh`、`cargo fmt --check` 全过；clippy 在改动文件里没有新增告警（协议 crate 既有的 `large_enum_variant` 等不在本次范围）。
+
+## 复审修复（2026-12-07，复审 `96e1e83` 的 6 条必须修）
+
+“修复前红”指同一份新测试在 `96e1e83` 上的结果（临时 worktree）；纯函数单测改用旧接口的等价写法（旧的 `resolved` 即撤销入口）。全部是断言失败，不是编译失败。
+
+| # | 问题 | 修法 | 回归测试 | 修复前红 |
+| --- | --- | --- | --- | --- |
+| 1 | 外部轮先结束、本地轮随后被接受时，桌面丢掉本地活动轮 | 每个 `LiveTurn` 记自己的 turn ID；`TurnStarted` 命中待确认的本地轮时把它恢复为活动轮（移到末尾、`running` 指回它）；回复按 turn ID 归属 | `live::local_send_accepted_after_delivered_turn_becomes_active_again`（断言 `running`、`can_send`、取消目标、两轮回复各归其轮） | 是：本地 `TurnStarted` 不被接受，`running` 为空 |
+| 2 | 撤销跨轮丢失（客户端读取暂停时，B 轮的撤销先于 A 轮结束被处理） | 拆成 `decided`（客户端决定，只移除已见请求）与 `withdrawn`（vendor 撤销，未见则记下）；记下的撤销只在对应请求到达时消费，不随轮次结束清除 | 单测 `withdrawal_survives_an_earlier_turn_finishing`、`stale_decisions_are_not_remembered` | 是：B 的请求到达后报 `blocked`。端到端“暂停读取”依赖事件通道容量与管道缓冲的配合，构造脆弱，改用单测钉住同一交错顺序 |
+| 3 | CC 用不上 daemon 选中的 hc | attach 时把选中程序以 `hc` 为名链接进私有目录 `agentdeck-hc-<pid>/bin`（临时名 + rename 原子替换），CC 启动时前置到 PATH；只有 `herdr-core` 文件名的安装也能按 `hc` 调用 | `fake_hc_core_discovery_and_minimum_version` 的 Herdr 设置用例：fake CC 执行 `hc send t9 hi`，断言 fake hc 收到调用且 `HC_TERMINAL_ID` 为代理地址 | 是：CC 里找不到 `hc`，输出为空 |
+| 4 | daemon 与机器页发现规则不一致，失效候选挡住可用的 | 新模块 `agentdeckd/src/hc_locate.rs`，桌面经 `#[path]` 引入同一份源文件（不放进中立协议 crate，也不为一个模块新建 crate）：同一候选顺序（Herdr 设置 → PATH → 登录 shell PATH → `HC_INSTALL_DIR` 与常见目录），候选须 `--version` 输出 `hc <semver>`，否则跳过；取第一个通过的，版本与代际仍由 daemon 对选中项判断。探测 stdin 置空、5 秒超时；daemon 在阻塞线程探测并缓存 30 秒（只读终端列表被轮询） | `fake_hc_discovery_skips_broken_candidates_like_machine_page`（不可执行的配置项被跳过；`HC_INSTALL_DIR`；假 `$SHELL` 打印的 PATH）；桌面 `detection_and_local_upgrade_use_the_selected_absolute_entry` 原样通过 | 是：配置项挡住 PATH 上的 hc，没起代理 |
+| 5 | 实时本地输入被当成外部输入解包 | 解包只在读历史的入口（`daemon::restore_external_input`）；渲染只看事件里的 `origin`；格式说明补“逐字粘贴的完整包装在历史里与真实投递无法区分” | `transcript` 本地包装原文按原样显示；`daemon::history_entry_restores_wrapped_external_input` | 是：本地输入显示为“外部输入” |
+| 6 | 回信提示接受选项形式的地址 | 只认 `t<数字>[小写字母]`，可带 `<机器名>/` 前缀；其余省略回信命令 | 单测 `agent_prompt_marks_external_input_with_reply_hint`（`--help`、`-t4`、`ext`、`t4;ls` 等） | 是：`--help` 被当成地址 |
+
+顺手项：#2 的测试拆为 `fake_hc_second_connection_cannot_replace_bound_bridge`（替换防护，不依赖凭据文件；凭据文件可读时再加一次“已绑定时凭据正确也拒绝”）与 `fake_hc_ticket_stays_out_of_argv`（凭据不进 argv）；协议 README 把“旧客户端跳过新事件”限定为旧桌面（v10 CLI 以退出码 3 退出）。所有拉起 daemon 的 bridge 测试默认清掉 `SHELL` 与 `HC_INSTALL_DIR`，发现规则不会摸到用户真实的 hc。
