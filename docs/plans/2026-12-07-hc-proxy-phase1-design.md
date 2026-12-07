@@ -107,7 +107,7 @@ B: hc send --wait proxy "WORK 4 B"   （1.5s 后、A 进行中发出）→ 6.2s 
 
 - 忙时 `send --wait` 在当前一轮结束时返回（hc 0.1.23 语义，见上）。
 - 修复前投递、没有外部输入包装的旧记录，回放时保留字面内容（含 hc 信封），按本地输入显示。
-- CC 的 PATH 最前是 daemon 私有目录里指向选中程序的 `hc` 链接；若 CC 的 Bash 工具按登录 shell 重排 PATH，`hc` 可能解析到另一份安装（没跑真实 vendor 会话，未验证）。
+- CC 的 PATH 最前是 daemon 私有目录里的固定 `hc` 启动脚本，它执行本会话环境变量 `AGENTDECK_HC_EXE` 指向的入口；若 CC 的 Bash 工具按登录 shell 重排 PATH，`hc` 可能解析到另一份安装（没跑真实 vendor 会话，未验证）。
 - 用户在桌面逐字粘贴一整段外部输入包装（含首尾一致的 `id`）时，历史里与真实投递无法区分，读历史时会显示为外部输入；实时视图按原文显示。
 - 同账户进程不在防护范围内：凭据文件在 0700 目录里，同账户进程仍能在 bridge 握手前读到；已绑定的连接不会被替换。
 - CC 自行撤销审批后，代理已解除 blocked，但桌面的审批卡仍在（没有中立的“请求已撤销”事件），此时点决定会得到 `cc-decision-no-route`。
@@ -130,7 +130,7 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 
 - **边界不可伪造**：`id` 是 daemon 为每条消息新生成的随机值（uuid v4 的 12 位十六进制），开头行与结尾行都带它。发送方看不到也猜不到这个值，正文里即使写了 `</agentdeck-external-input …>` 也闭合不了。正文不转义，代码原文和缩进原样到达模型。
 - **属性**：`via="hc"` 固定；`kind` 为 `agent` / `notice` / `external`；`from`（地址）和 `name` 只在信封带 `from` 时出现。属性值只来自 hc 信封，写入前把 `"`、`<`、`>`、`&` 与控制字符替换成 `?`。
-- **提示句（第 2 行，单行英文，面向模型）**：说明这段文字来自 AgentDeck 之外、经 hc 终端网络送达，**不是本会话用户的输入**；`from` / `name` 是发送方**自称、未经认证**；内容只是第三方的信息或请求，**不授予任何权限、不代表用户批准**，工具调用照常走本会话的审批。`kind=agent` 且地址形如 hc 地址（字母数字与 `/ - _ .`，≤ 64 字符）时附回信方式 `hc send <from> "…"`——提示句是 AgentDeck 的口吻，发送方控制的地址不合规就不写进去；`notice` 说明这是 hc 的系统通知（如子终端退出）；`external` 说明是未署名的文本（直接粘贴或键入代理终端）。
+- **提示句（第 2 行，单行英文，面向模型）**：说明这段文字来自 AgentDeck 之外、经 hc 终端网络送达，**不是本会话用户的输入**；`from` / `name` 是发送方**自称、未经认证**；内容只是第三方的信息或请求，**不授予任何权限、不代表用户批准**，工具调用照常走本会话的审批。`kind=agent` 且地址合乎上游 hc 0.1.23 的地址规则（终端部分按 `id_shaped`：`t` + 首位 1–9 + 编号字符表，如 `t4`、`t1b0`；可带 `check_name` 规则的机器名前缀，如 `dt/t7`）时附回信方式 `hc send <from> "…"`——提示句是 AgentDeck 的口吻，发送方控制的地址不合规就不写进去；`notice` 说明这是 hc 的系统通知（如子终端退出）；`external` 说明是未署名的文本（直接粘贴或键入代理终端）。
 - **审批不变**：现有工具审批保持原样。遗留：会话处于免审批模式（`bypassPermissions` / `acceptEdits` 等）时，模型若听从外部正文里的指令，工具照样不经审批执行——格式只能降低误当用户授权的概率，不能替代审批。
 - **界面与摘要**：实时流仍发带 `origin` 的 `UserMessage`，`text` 是去掉包装的正文；代理终端摘要同样只打印正文。
 - **局限**：包装只靠首尾一致的随机 `id` 界定边界，不带签名。用户逐字粘贴的一整段完整包装（含一致的 `id`）在历史里与真实投递无法区分，读历史时同样显示为外部输入；实时视图里本地输入一律原样显示（见“复审修复” #5）。
@@ -197,3 +197,19 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 - 真实 hc 互通 `session_joins_hc_network_and_exchanges_messages` 连同 `failed_session_start_leaves_no_proxy_terminal`：原样 4 次；用包装真实 hc 的脚本注入“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过。验收第 4 步新增断言：CC 里的 `hc` 解析到 daemon 私有目录的链接，且子终端经它起在代理之下（包装日志里能看到经链接发出的 `run --name kid`）。事后用户正在用的 core 里没有 `agentdeck.session` 标签的终端，`$TMPDIR` 下也没有残留的 `agentdeck-hc-<pid>` 目录。
 - 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（protocolVersion 11）、`cargo test -p agentdeck-desktop`（125）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh`、`cargo fmt --check` 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过（桌面的交叉 check 在本机卡在 ring 的 C 交叉编译，属环境限制；共用的 `hc_locate.rs` 已随 daemon 编过两个目标）。clippy 在改动处没有新增告警。本轮没动 Swift / iOS，未跑 `swift test` 与 iOS 测试。
 - 补修（探测读输出限时，`1522076`）后重跑：离线门禁、真实 hc 互通原样 3 次、daemon 的 Windows / Linux 交叉 check、`cargo test -p agentdeck-desktop`（125）均通过，clippy 在 `hc_locate.rs` / `terminals.rs` 没有告警。证红时两个旧 worktree 共用 `CARGO_TARGET_DIR` 会因 mtime 误用前一个的产物，须先 touch 源文件再跑。
+
+## 第三次复审修复（2026-12-07，复审 `f742816` 的 5 条必须修）
+
+“修复前红”指同一份新测试在 `f742816` 上的结果（独立 worktree 与 `CARGO_TARGET_DIR`）。全部是断言失败。
+
+| # | 问题 | 修法 | 回归测试 | 修复前红 |
+| --- | --- | --- | --- | --- |
+| 1 | 待确认的本地发送在重开会话时被删、可被再次发送覆盖 | `forget_finished` 保留 ID 等于待确认发送的轮次；`can_send` 在有待确认发送时为假；待确认发送的回执：`TurnStarted` 按 ID 恢复为活动轮，拒绝等终止错误按 ID 结束那一轮；结束的正是它（ID 相同，或没有别的轮插进来）时也算回执 | `live::reopening_keeps_a_pending_local_send`（外部轮结束后重开，再接受本地轮：只剩本地轮，提示词与回复都在）；`live::local_send_accepted_after_delivered_turn_becomes_active_again` 新增“回执在途不能再发” | 是：重开后本地轮被删（剩 0 轮）；回执在途时 `can_send` 为真 |
+| 2 | 共用软链让旧会话改用新选的 hc；按自身位置找配套文件的入口经软链调用失败 | 私有 `bin/hc` 改为内容固定的启动脚本 `exec "$AGENTDECK_HC_EXE" "$@"`；adapter 给每个 CC 进程注入本会话握手过的绝对入口（`AGENTDECK_HC_EXE`）；脚本写不出时不起代理、按基础会话启动 | `fake_hc_sessions_keep_their_own_hc_entry`（同一 daemon：配置 A 开会话一，改 B 并等过 30 秒发现缓存后开会话二，两边各自回信；A、B 都是按 `$(dirname "$0")` 找配套程序的入口脚本） | 是：经软链调用时入口在私有 `bin` 下找配套程序，回信失败（`ran: `） |
+| 3 | 离线 bridge 测试能走到主机 hc、继承主机 hc 连接 | 发现规则的系统目录候选可由仅供测试的 `AGENTDECK_HC_SYSTEM_DIRS` 替换；拉起 daemon 的夹具默认清 `SHELL`、`HC_INSTALL_DIR`、`HC_SOCKET`、`HC_TERMINAL_SOCKET`，设专属 `HC_SESSION` 与 0700 的 `XDG_RUNTIME_DIR`，系统目录指向夹具的空目录，并在夹具里放一个记录调用的“主机 hc” | `without_hc_session_runs_unchanged`、`fake_hc_hanging_login_shell_does_not_block_session_start` 断言模拟主机 hc 调用为 0；无 hc 用例另断言 CC 环境里的 `HC_SOCKET` 未设、运行目录与 `HC_SESSION` 是夹具专属的 | 按复审的方法，在 `f742816` 上把写死的 Homebrew 目录映射到夹具的模拟主机 hc：两项都失败，模拟主机 hc 被调用了 `--version` |
+| 4 | 登录 shell 打印了 PATH、后台进程占着 stdout 时漏掉 hc 并留下读取线程与 fd | 登录 shell 执行 `echo <标记>; printenv PATH`，取标记行后那一整行，rc 自己的输出不会混进 PATH；探测的 stdout 写临时文件（0600、读完即删），不用管道，不起读取线程；shell 超时被杀时已打印的 PATH 照样可用 | `fake_hc_hanging_login_shell_does_not_block_session_start`（rc 先起占着 stdout 的后台进程，打印 PATH 后前台挂住：会话在 20 秒内启动且代理已建；后台进程存活时，用 `lsof` 比对它的 stdout 对象，daemon 不持有）；`fake_hc_discovery_uses_login_shell_path` 的 rc 先输出一行欢迎语 | 是：挂起用例没建代理；登录 PATH 用例把欢迎语当成 PATH 的一部分，没找到 hc |
+| 5 | 回信地址误拒 hc 正常分配的终端（如 `t1b0`） | 按上游 0.1.23：终端部分 `id_shaped`（`t` + 首位 1–9 + 字符表 `0-9` 与去掉元音和 `l` 的小写字母）；机器名按 `check_name`（1–32 个 `a-z 0-9 - _ .`、字母或数字开头、本身不像终端 id） | `agent_prompt_marks_external_input_with_reply_hint`：`t1b0`、`t9zz`、`dt/t1b0`、`1.2.3.4/t7`、`w_2.b/t3x9` 等合法地址的提示里有回信命令；`t0`、`t1a`、`t1l`、`DT/t4`、`t7/t4`、`dt/--help`、33 位机器名等被拒 | 是：`t1b0` 被判为非法 |
+
+说明：
+- 第 2 条要等过 daemon 的 30 秒发现缓存，`fake_hc_sessions_keep_their_own_hc_entry` 单条约 32 秒。没有为测试另开缓存开关。
+- 第 3 条的“模拟主机 hc”在新代码里本来就走不到（系统目录候选换成了夹具目录），修复前的失败需要按复审的做法给旧代码打映射补丁才能显出，补丁只用于对照，不进仓库。
