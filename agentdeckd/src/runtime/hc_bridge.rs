@@ -134,25 +134,31 @@ fn note(origin: &MessageOrigin) -> String {
     note
 }
 
-/// hc 终端地址：`t<数字>[小写字母]`，可带机器前缀 `<机器名>/`（如 `t4`、`t1b`、`dt/t7`）。
+/// hc 终端地址，规则同上游 hc 0.1.23（`addr.rs` 的 `check_name`、`terminals.rs` 的 `id_shaped`）：
+/// 终端部分是 `t` + 首位 1–9 + 其后的编号字符表（如 `t4`、`t1b`、`t1b0`）；可带机器前缀
+/// `<机器名>/`，机器名 1–32 个 `a-z 0-9 - _ .`、以字母或数字开头、本身不像终端 id。
 /// 名字、选项（`--help`）等其他形式都不算，回信提示只写这种地址。
 fn hc_address(address: &str) -> bool {
-    let (machine, terminal) = match address.split_once('/') {
-        Some((machine, terminal)) => (Some(machine), terminal),
-        None => (None, address),
+    /// 上游的编号字符表：数字加去掉元音和 `l` 的小写字母。
+    const SYMBOLS: &[u8] = b"0123456789bcdfghjkmnpqrstvwxyz";
+    let id_shaped = |local: &str| {
+        local.strip_prefix('t').is_some_and(|rest| {
+            rest.starts_with(|c: char| matches!(c, '1'..='9'))
+                && rest.bytes().all(|b| SYMBOLS.contains(&b))
+        })
     };
-    let machine_ok = machine.is_none_or(|m| {
-        m.len() <= 64
-            && m.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && m.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    });
-    let digits = terminal.strip_prefix('t').unwrap_or("");
-    let letters = digits.trim_start_matches(|c: char| c.is_ascii_digit());
-    machine_ok
-        && digits.len() > letters.len()
-        && letters.len() <= 4
-        && letters.chars().all(|c| c.is_ascii_lowercase())
+    let machine_name = |name: &str| {
+        name.len() <= 32
+            && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+            })
+            && !id_shaped(name)
+    };
+    match address.split_once('/') {
+        Some((machine, terminal)) => machine_name(machine) && id_shaped(terminal),
+        None => id_shaped(address),
+    }
 }
 
 // ── 纯逻辑：终端输入切分（bridge 侧）───────────────────────────────────────
@@ -1356,12 +1362,50 @@ mod tests {
         assert!(!note.contains("rm$") && !note.contains("hc send"), "{note}");
         let dt = classify(r#"<hc from="dt/t7 lead">hi</hc>"#).0;
         assert!(agent_prompt(&dt, "hi").contains("hc send dt/t7 "));
-        for good in ["t4", "t1b", "dt/t7", "my-box/t12"] {
+        // 上游合法地址：首位之后数字与辅音可混排（第 580 个终端是 `t1b0`），可带机器前缀。
+        for good in [
+            "t4",
+            "t1b",
+            "t1b0",
+            "t9zz",
+            "dt/t7",
+            "dt/t1b0",
+            "my-box/t12",
+            "1.2.3.4/t7",
+            "w_2.b/t3x9",
+        ] {
             assert!(hc_address(good), "{good}");
+            let origin = classify(&format!("<hc from=\"{good} ext\">hi</hc>")).0;
+            let prompt = agent_prompt(&origin, "hi");
+            assert!(
+                prompt.contains(&format!("hc send {good} ")),
+                "{good}: {prompt}"
+            );
         }
         // 自述来源是选项、名字或残缺地址时不写回信命令。
         for bad in [
-            "--help", "-t4", "ext", "t", "tx", "T4", "t4/x", "/t4", "-x/t4", "a/b/t4", "t4;ls",
+            "--help",
+            "-t4",
+            "ext",
+            "t",
+            "tx",
+            "T4",
+            "t4/x",
+            "/t4",
+            "-x/t4",
+            "a/b/t4",
+            "t4;ls",
+            "t0",
+            "t01",
+            "t1a",
+            "t1l",
+            "T1b0",
+            "dt/t1a",
+            "DT/t4",
+            "t7/t4",
+            "dt/",
+            "dt/--help",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/t4",
         ] {
             assert!(!hc_address(bad), "{bad}");
             let origin = classify(&format!("<hc from=\"{bad}\">hi</hc>")).0;
