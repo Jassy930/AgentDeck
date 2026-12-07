@@ -213,3 +213,8 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 说明：
 - 第 2 条要等过 daemon 的 30 秒发现缓存，`fake_hc_sessions_keep_their_own_hc_entry` 单条约 32 秒。没有为测试另开缓存开关。
 - 第 3 条的“模拟主机 hc”在新代码里本来就走不到（系统目录候选换成了夹具目录），修复前的失败需要按复审的做法给旧代码打映射补丁才能显出，补丁只用于对照，不进仓库。
+
+第三次复审修复后复验（2026-12-07，macOS，hc 0.1.23）：
+
+- 真实 hc 互通（连同启动失败不残留）：原样 3 次；“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过（包装日志确认两种延迟各生效 6 次）。验收第 4 步中 CC 经私有 `bin/hc` 启动脚本开出子终端（日志中有 12 次 `run --name kid`，与 6 次延迟运行的包装层与真实层各一次相符），子终端的 parent 是代理。事后用户的 core 里没有 `agentdeck.session` 终端，`$TMPDIR` 下没有残留的 `agentdeck-hc-<pid>`。
+- 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（v11）、`cargo test -p agentdeck-desktop`（126）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh`、`cargo fmt --check` 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过。clippy 在本轮改动处没有新增告警（`hc_bridge::Effect` 的 `large_enum_variant` 自第一阶段起就有）。未跑 Swift / iOS（本轮未改）。
