@@ -4,6 +4,7 @@
 )]
 
 mod daemon;
+mod hc_install;
 mod herdr;
 mod live;
 mod machines;

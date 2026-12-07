@@ -156,6 +156,15 @@ Windows 使用原生 `agentdeckd.exe` 和平台 PATH；vendor 发现跳过 shell
 Windows 客户端需安装 OpenSSH `ssh.exe`。当前远端启动和安装仅支持 Linux/macOS，
 不支持 Windows 主机作为 SSH 目标；真实 Windows SSH 联通性尚须单独验收。
 
+在机器页可以管理 herdr-core（hc）。本机卡片显示已安装版本和绝对路径，先查 Herdr 的
+`settings.json` 中的 `core`，再查 PATH 和平台默认目录。缺失时点「安装 hc」，以当前用户运行
+Herdr 官方安装器，固定安装 0.1.23。旧版可点「升级 hc」从原路径更新，包管理器安装则显示原渠道的升级命令。
+
+远端卡片的「安装 hc 并加入 hc 网络」会将 SSH 目标登记到本机当前 hc session，之后可通过该账户访问远端终端和文件。
+本机须已安装 hc 0.1.23 或更高版本。AgentDeck 会复用已登记的默认远端 session，由 hc 按需传包，
+并通过实际握手核对远端 core 版本。同代低版本从远端原路径升级；可在卡片上刷新查看当前连接状态。
+离线登记显示为未连接。hc 的安装和升级保留该机器现有的 agentdeckd 连接。
+
 机器卡片提供「检查更新」，读取当前常驻连接中运行的 `agentdeckd` 版本，与桌面配套版本比较；
 检查不查询 GitHub 最新发布，也不主动重启连接。检查期间显示「检查中…」，失败显示具体原因并保留上次成功读取的版本和协议，
 并与该机器的 CLI 安装／更新、daemon 安装／升级互斥。本机 `agentdeckd` 随桌面 App 一起更新。

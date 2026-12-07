@@ -82,6 +82,18 @@ Herdr 官网的 Core 页面链接到源码仓库 `herdrdev/herdr-core`，安装�
 
 后续实现的验收应集中在直接影响方案的三处：干净用户目录首次安装后能通过原入口自行更新；已有 Herdr 或包管理器安装时继续使用同一份；macOS → Linux 异构 SSH 对“完全缺失”和“同代低版本”均能得到正确的最终运行版本。本机既有实验只覆盖 C′ 的代理行为，这三条安装链路均未在本次只读调研中执行。[上游安装与更新规则][security] · [机器安装实现][mcli] · [既有实验][eval]
 
+## 桌面实现验收（2026-12-07）
+
+macOS arm64 使用两个独立的临时 HOME、`HC_INSTALL_DIR`、XDG 目录和 hc session。官方安装器的绝对路径入口和更新回执如下（省略临时路径及进程号）。
+
+| 操作 | 官方输出 |
+| --- | --- |
+| 全新安装 0.1.23 后读取版本 | `hc 0.1.23 installed as Herdr Core.app.`，`--version` 返回 `hc 0.1.23` |
+| 同一入口执行 `update --version 0.1.23 --json` | `{"now":"hc 0.1.23","release":"0.1.23","updated":false}` |
+| 另一目录从官方 0.1.22 升级 | `was="hc 0.1.22"`、`now="hc 0.1.23"`、`release="0.1.23"`、`restarted=false`；原入口复读 0.1.23，握手返回第 1 代，随后关闭该临时 core |
+
+桌面单测使用假 hc 与隔离 shell 验证远端登记、复制后重试、原路径升级和连接状态核对。真实跨机安装及 Windows 原生安装仍待验收。
+
 [site]: https://herdr.dev/core/
 [latest]: https://releases.herdr.dev/core/latest.json
 [manifest]: https://releases.herdr.dev/core/0.1.23/manifest.json

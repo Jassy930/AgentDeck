@@ -32,6 +32,7 @@ use gpui_component::{
 };
 
 use crate::daemon;
+use crate::hc_install::{self, Operation as HcOperation};
 use crate::herdr::{self, TerminalView};
 use crate::live::LiveSession;
 use crate::machines;
@@ -440,6 +441,8 @@ pub(crate) struct Machine {
     pub daemon_checking: bool,
     pub daemon_check_error: Option<String>,
     pub installing: bool,
+    pub hc_operation: Option<HcOperation>,
+    pub hc_status: Option<Result<hc_install::Status, String>>,
     /// 最近一次安装 agentdeckd 的结果：成功为新 daemon 的 `--version`，失败为错误。
     pub install_result: Option<Result<String, String>>,
     /// 这台机器 hc 里的 agent 终端；没装 hc 或协议不一致时为空。
@@ -461,6 +464,8 @@ impl Machine {
             daemon_checking: false,
             daemon_check_error: None,
             installing: false,
+            hc_operation: None,
+            hc_status: None,
             install_result: None,
             terminals: Vec::new(),
         }
@@ -488,9 +493,20 @@ impl Machine {
         self.daemon_protocol == Some(u64::from(agentdeck_protocol::PROTOCOL_VERSION))
     }
 
+    pub fn installing_software(&self) -> bool {
+        self.installing || self.hc_operation == Some(HcOperation::Install)
+    }
+
+    pub fn maintenance_busy(&self) -> bool {
+        self.connecting
+            || self.installing_software()
+            || self.daemon_checking
+            || self.agents.iter().any(|agent| agent.operation.is_some())
+    }
+
     pub fn can_update_agents(&self) -> bool {
         !self.connecting
-            && !self.installing
+            && !self.installing_software()
             && !self.daemon_checking
             && self.daemon_protocol == Some(u64::from(agentdeck_protocol::PROTOCOL_VERSION))
     }
@@ -548,7 +564,7 @@ fn sessions_refresh_ready(pending: usize, machines: &[Machine]) -> bool {
         && !machines.is_empty()
         && machines.iter().all(|machine| {
             !machine.connecting
-                && !machine.installing
+                && !machine.installing_software()
                 && machine.agents.iter().all(|agent| agent.operation.is_none())
         })
 }
@@ -939,6 +955,9 @@ impl Shell {
         self.machines.push(machine);
         self.load_machine(id, cx);
         self.poll_terminals(id, cx);
+        if matches!(self.stage, Stage::Machines) {
+            self.hc_operation(id, HcOperation::Check, cx);
+        }
         // 机器移除后 Client 释放，读线程结束，通道关闭，这个任务随之退出。
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -1482,11 +1501,7 @@ impl Shell {
         let Some(machine) = self.machine_mut(id) else {
             return;
         };
-        if machine.connecting
-            || machine.installing
-            || machine.daemon_checking
-            || machine.agents.iter().any(|agent| agent.operation.is_some())
-        {
+        if machine.maintenance_busy() {
             return;
         }
         machine.daemon_checking = true;
@@ -1517,11 +1532,7 @@ impl Shell {
         let Some(host) = machine.host.clone() else {
             return;
         };
-        if machine.connecting
-            || machine.installing
-            || machine.daemon_checking
-            || machine.agents.iter().any(|agent| agent.operation.is_some())
-        {
+        if machine.maintenance_busy() {
             return;
         }
         machine.installing = true;
@@ -1548,6 +1559,40 @@ impl Shell {
                     shell.load_machine(id, cx);
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn hc_operation(&mut self, id: u64, operation: HcOperation, cx: &mut Context<Self>) {
+        let Some(machine) = self.machine_mut(id) else {
+            return;
+        };
+        if machine.hc_operation.is_some()
+            || (operation == HcOperation::Install && machine.maintenance_busy())
+        {
+            return;
+        }
+        machine.hc_operation = Some(operation);
+        let host = machine.host.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match operation {
+                        HcOperation::Check => hc_install::check(host_str(&host)),
+                        HcOperation::Install => hc_install::install(host_str(&host)),
+                    }
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                if let Some(machine) = shell.machine_mut(id) {
+                    machine.hc_operation = None;
+                    machine.hc_status = Some(result);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -1998,7 +2043,7 @@ impl Shell {
     pub fn retry_machine(&mut self, id: u64, cx: &mut Context<Self>) {
         if self
             .machine_mut(id)
-            .is_some_and(|machine| machine.error.take().is_some())
+            .is_some_and(|machine| !machine.installing_software() && machine.error.take().is_some())
         {
             self.load_machine(id, cx);
             cx.notify();
@@ -2022,6 +2067,9 @@ impl Shell {
         self.remote_error = None;
         self.ssh_hosts = remotes::ssh_config_hosts();
         self.load_latest_versions(cx);
+        for id in self.machines.iter().map(|m| m.id).collect::<Vec<_>>() {
+            self.hc_operation(id, HcOperation::Check, cx);
+        }
         self.remote_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -2093,7 +2141,7 @@ impl Shell {
         let Some(index) = self.machines.iter().position(|machine| machine.id == id) else {
             return;
         };
-        if self.machines[index].installing {
+        if self.machines[index].installing_software() {
             return;
         }
         let machine = self.machines.remove(index);

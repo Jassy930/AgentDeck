@@ -12,6 +12,7 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::hc_install::{MIN_VERSION, Operation as HcOperation, Status as HcStatus};
 use crate::remotes;
 use crate::shell::{AgentHistory, AgentOperation, Machine, Shell, agent_label, machine_label};
 use crate::sidebar;
@@ -272,13 +273,7 @@ fn machine_card(
                 } else {
                     "检查更新"
                 })
-                .disabled(
-                    machine.connecting
-                        || machine.installing
-                        || machine.daemon_checking
-                        || machine.error.is_some()
-                        || machine.agents.iter().any(|agent| agent.operation.is_some()),
-                )
+                .disabled(machine.maintenance_busy() || machine.error.is_some())
                 .tooltip(format!(
                     "检查当前运行的 agentdeckd 是否匹配桌面配套版本 v{}",
                     remotes::DAEMON_VERSION
@@ -298,11 +293,7 @@ fn machine_card(
                     } else {
                         label_text.to_string()
                     })
-                    .disabled(
-                        machine.installing
-                            || machine.daemon_checking
-                            || machine.agents.iter().any(|agent| agent.operation.is_some()),
-                    )
+                    .disabled(machine.maintenance_busy())
                     .tooltip(format!(
                         "下载与桌面端同版本的预编译 agentdeckd v{}，装到该机器的 ~/.local/bin",
                         remotes::DAEMON_VERSION
@@ -310,24 +301,27 @@ fn machine_card(
                     .on_click(cx.listener(move |shell, _, _, cx| shell.install_daemon(id, cx))),
             )
         })
-        .when(machine.error.is_some() && !machine.installing, |header| {
-            header.child(
-                Button::new(SharedString::from(format!("retry-machine-{label}")))
-                    .ghost()
-                    .xsmall()
-                    .label("重试")
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.retry_machine(id, cx))),
-            )
-        })
+        .when(
+            machine.error.is_some() && !machine.installing_software(),
+            |header| {
+                header.child(
+                    Button::new(SharedString::from(format!("retry-machine-{label}")))
+                        .ghost()
+                        .xsmall()
+                        .label("重试")
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.retry_machine(id, cx))),
+                )
+            },
+        )
         .when(machine.host.is_some(), |header| {
             header.child(
                 Button::new(SharedString::from(format!("remove-machine-{label}")))
                     .ghost()
                     .xsmall()
                     .label("断开")
-                    .disabled(machine.installing)
-                    .when(machine.installing, |button| {
-                        button.tooltip("请等待 agentdeckd 安装完成后再断开")
+                    .disabled(machine.installing_software())
+                    .when(machine.installing_software(), |button| {
+                        button.tooltip("请等待安装完成后再断开")
                     })
                     .on_click(cx.listener(move |shell, _, _, cx| shell.remove_machine(id, cx))),
             )
@@ -360,6 +354,7 @@ fn machine_card(
         .border_color(cx.theme().border)
         .shadow_md()
         .child(header)
+        .child(hc_row(machine, cx))
         .when_some(daemon_hint, |card, hint| {
             card.child(
                 div()
@@ -412,6 +407,61 @@ fn machine_card(
                 .border_color(cx.theme().border)
                 .children(agents),
         )
+}
+
+fn hc_row(machine: &Machine, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    let id = machine.id;
+    let remote = machine.host.is_some();
+    let mut action = remote.then_some("安装 hc 并加入 hc 网络");
+    let mut detail = None;
+    let status = match &machine.hc_status {
+        Some(Ok(HcStatus::Local(Some(hc)))) => {
+            detail = Some(hc.path.display().to_string());
+            if hc.version < MIN_VERSION {
+                if let Some(hint) = hc.update_hint {
+                    detail = Some(format!("{} · {hint}", hc.path.display()));
+                } else {
+                    action = Some("升级 hc");
+                }
+            }
+            format!("本机已安装 hc {}", hc.version)
+        }
+        Some(Ok(HcStatus::Local(None))) => {
+            action = Some("安装 hc");
+            "本机未安装 hc".into()
+        }
+        Some(Ok(HcStatus::Remote(Some(link)))) => match &link.version {
+            Some(v) => format!("已连接的远端 core {v}（{}）", link.name),
+            None => format!("远端 core 未连接（{} · {}）", link.name, link.state),
+        },
+        Some(Ok(HcStatus::Remote(None))) => "远端 core 尚未加入 hc 网络".into(),
+        Some(Err(error)) => {
+            detail = Some(error.clone());
+            "hc 操作失败".into()
+        }
+        None => "herdr-core".into(),
+    };
+    let busy = machine.hc_operation.is_some();
+    v_flex().gap_1().child(
+        h_flex().gap_2().items_center()
+            .child(div().flex_1().text_sm().child(match machine.hc_operation {
+                Some(HcOperation::Check) => "正在检测 hc…".into(),
+                Some(HcOperation::Install) if remote => "正在安装并连接远端 hc…".into(),
+                Some(HcOperation::Install) => "正在安装或升级本机 hc…".into(),
+                None => status,
+            }))
+            .child(Button::new(("check-hc", id)).ghost().xsmall().label("刷新")
+                .disabled(busy).on_click(cx.listener(move |s, _, _, cx| s.hc_operation(id, HcOperation::Check, cx))))
+            .when_some(action, |row, label| row.child(
+                Button::new(("install-hc", id)).outline().xsmall().label(label)
+                    .disabled(busy || machine.maintenance_busy())
+                    .tooltip(if remote { "登记到当前 hc 网络，允许通过该账户访问远端终端和文件，掉线后自动重连" }
+                             else { "使用当前账户安装或升级到 hc 0.1.23" })
+                    .on_click(cx.listener(move |s, _, _, cx| s.hc_operation(id, HcOperation::Install, cx)))
+            ))
+    ).when_some(detail, |row, text| row.child(div().text_xs().whitespace_normal()
+        .text_color(if matches!(machine.hc_status, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
+        .child(text)))
 }
 
 fn daemon_install_offer(machine: &Machine) -> (Option<&'static str>, Option<String>) {
@@ -595,8 +645,8 @@ fn agent_row(
                 .tooltip(if !machine.can_update_agents() {
                     if machine.daemon_checking {
                         "正在检查 daemon 版本，请稍候".to_string()
-                    } else if machine.installing {
-                        "正在安装或升级 agentdeckd，请稍候".to_string()
+                    } else if machine.installing_software() {
+                        "这台机器正在安装软件，请稍候".to_string()
                     } else if machine.daemon_version.is_none() {
                         "正在确认 daemon 协议".to_string()
                     } else {
