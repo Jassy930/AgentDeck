@@ -487,11 +487,12 @@ fn session_joins_hc_network_and_exchanges_messages() {
     daemon.expect("turn 5 finished", turn_finished(&turn5));
 
     // 4 + 3b：CC 带注入的 HC_TERMINAL_ID 起子终端 → parent 是代理；子终端退出的
-    // note 作为 origin=notice 的用户轮投递回会话。
+    // note 作为 origin=notice 的用户轮投递回会话。CC 里的 `hc` 必须是 daemon 私有目录里
+    // 指向选中程序的链接（复审 #3），不是则不执行、输出为空。
     core.run(&[
         "send",
         &proxy,
-        "RUN hc run --bg --json --name kid -- sh -c 'echo kid-out; sleep 1; exit 3'",
+        "RUN case \"$(command -v hc)\" in */agentdeck-hc-*/bin/hc) hc run --bg --json --name kid -- sh -c 'echo kid-out; sleep 1; exit 3';; esac",
     ]);
     let turn6 = delivered(&mut daemon, 6)["turnId"]
         .as_str()
