@@ -4,7 +4,7 @@
 - 评估对象：herdr-core `hc 0.1.23`（`~/.local/share/herdr-core/current`），AgentDeck `master` 9812ec9（协议 v9，workspace 0.1.6）
 - 性质：只读评估，分两轮。没有改代码，也没有跑真实 vendor 会话：按 `AGENTS.md`，真实 Codex/CC 会话需要用户另行授权。
   - 第一轮评估后端切换（第 1–6 节）。hc 实验使用 `HC_SESSION=agentdeck-eval`。
-  - 第二轮评估多 agent 编排（第 7 节），依据加了：docket mod 的 `dispatch.js` / `lead.js`、`alma lead` skill 与 CLI 帮助、`claude --help`、claude 2.1.336 二进制字符串、`codex app-server generate-json-schema`（含 `--experimental`）、`codex mcp --help`。hc 实验使用 `HC_SESSION=agentdeck-eval2`。
+  - 第二轮评估多 agent 编排（第 7 节；7.7 机制补验用 `HC_SESSION=agentdeck-eval3`），依据加了：docket mod 的 `dispatch.js` / `lead.js`、`alma lead` skill 与 CLI 帮助、`claude --help`、claude 2.1.336 二进制字符串、`codex app-server generate-json-schema`（含 `--experimental`）、`codex mcp --help`。hc 实验使用 `HC_SESSION=agentdeck-eval2`。
   - 两次 hc 实验都用 `/tmp` 下的独立 XDG 目录，做完已停止对应 core 并删除目录，没有碰用户正在运行的 hc 终端。
   - Claude 官方文档网页本次取不到（WebFetch 返回 “Socket is closed”），CC 相关依据只限 help、二进制字符串和仓库代码。
 
@@ -182,6 +182,12 @@ agentdeckd 是 vendor 协议到中立事件流的翻译器。hc 是终端运行�
 - 中途注入、Codex 和跨机放到后续阶段。
   - Codex 的前提是先解除 M0 限制：固定 never / read-only / 无 MCP，审批未接通，live 会话有精确版本门禁。
 - 在这之前还有一个零代码的第 0 阶段可以马上验证需求：AgentDeck 里的 CC 会话直接用 Bash 调 `hc`，单向调度 hc agent。需用户授权跑真实会话。
+- **机制补验（7.7）已确认 C′ 依赖的 hc 机制全部成立**：
+  - 信封来源只取 `HC_TERMINAL_ID`。
+  - 代理上报的 7501 状态驱动 `wait` 和 `send --wait`。
+  - 上报 blocked 后，父方收到通知，其他人的 `send` 被拒（exit 9）。
+  - 以代理身份 `hc run` 的子终端，`parent` 是代理，子终端退出或 blocked 时以 `<hc>…</hc>` 粘贴进代理的输入。
+- 修订：代理收到消息要立刻上报 working，否则每条 send 白等约 5 秒。信封可以被同用户的任何进程冒用，不能当认证。
 
 ### 7.1 hc 多 agent 能力的组成：core 提供 vs 约定
 
@@ -205,7 +211,7 @@ agentdeckd 是 vendor 协议到中立事件流的翻译器。hc 是终端运行�
 
 - 两个终端跑的都是从不上报 7501 的普通程序，带 `HC_TERMINAL_ID` 互发 `hc send`，对方收到的是**裸文本**，没有信封。
 - 本会话收到的消息带 `<hc from="t10w">`。
-- 信封是否只对上报了 7501 的目标生成，**未验证**。实验里父终端也不是 agent，杀子终端的又是父方自己，这两点都会干扰判断。
+- 7.7 已补验：信封只对上报过 7501 的 agent 目标生成，来源只取发送方的 `HC_TERMINAL_ID`。
 
 小结：hc 的 core 提供的是**机制**，包括地址、投递、等待、父子、状态、跨机。“谁向谁汇报、用什么格式”全靠 skill 文档和 mod 约定。
 因此 AgentDeck 接入时只需在机制层实现：可寻址、能上报状态、能接收粘贴文本。约定层（skill）可以原样复用。
@@ -228,7 +234,7 @@ vendor 原生子 agent 只在本 vendor 进程内，不跨 vendor、不跨机。
 | --- | --- | --- | --- | --- | --- |
 | **A** 会话直接跑在 hc 里（TUI），结构化视图取自 JSONL 和 hooks | 即第一轮路线一 | **全部现成**：hc 已覆盖 claude/codex/pi 等 TUI agent 和跨机 | **大幅退化**：无 partial streaming；审批和提问要靠 hooks 或读屏，按键回答；图片只能 `put` 后粘贴路径（第 2 节） | 3–6 个月 | 每个 CC/Codex 版本都可能打破读屏；违背 N1/N2/N4；AgentDeck 变成 Herdr 的翻版 |
 | **B** agentdeckd 自建编排，注入 spawn/send/wait/read/list 工具 | CC 走 `--mcp-config`（需新建 IPC 回连）或 SDK MCP（未文档化）；Codex 走 MCP（需先解除 M0）或 experimental dynamicTools；外来消息作为带来源的用户轮投递 | 只在 AgentDeck 自己的会话之间；**不通 hc 网络**；跨机要么经桌面中转（应用必须开着），要么新建 daemon 间通道 | **全部保留**；子会话的审批照常显示为审批卡 | CC 单机 3–4 周；加 Codex 前提另计；跨机再加 2–3 周 | 重造 hc 已有机制；子会话卡在审批时怎么通知父方、长 wait 占住父方 turn、权限继承、注入内容不可信，这些都要自己设计 |
-| **C′**（推荐）AgentDeck 会话在 hc 中可寻址，编排复用 hc | 每个会话一个代理终端（上报 7501，接收粘贴文本，转回 daemon），vendor 子进程环境注入 `HC_TERMINAL_ID=<代理>`；AgentDeck 里的 agent 用 Bash 调 `hc` | **与 hc 网络双向互通**：父子、wait、信封、跨机都由 hc 提供；AgentDeck 会话可以当 lead，也可以当被派单方 | **全部保留**；外来消息显示为带来源标记的用户轮；hc 侧 `read` 看到代理终端打印的文本摘要 | 第一阶段 2–3 周（7.5）；之后每阶段 2–3 周 | 依赖 0.1.x 的 hc；`HC_TERMINAL_ID` 由非该终端内的进程使用，是否会被 core 以后收紧**未知**（实测本地可用）；代理终端在 daemon 退出后要正确上报退出 |
+| **C′**（推荐）AgentDeck 会话在 hc 中可寻址，编排复用 hc | 每个会话一个代理终端（上报 7501，接收粘贴文本，转回 daemon），vendor 子进程环境注入 `HC_TERMINAL_ID=<代理>`；AgentDeck 里的 agent 用 Bash 调 `hc` | **与 hc 网络双向互通**：父子、wait、信封、跨机都由 hc 提供；AgentDeck 会话可以当 lead，也可以当被派单方 | **全部保留**；外来消息显示为带来源标记的用户轮；hc 侧 `read` 看到代理终端打印的文本摘要 | 第一阶段 2–3 周（7.5）；之后每阶段 2–3 周 | 依赖 0.1.x 的 hc；`HC_TERMINAL_ID` 由非该终端内的进程使用，7.7 实测可用（`HC_SCOPE` 不参与），但 core 以后是否收紧**未知**；代理终端在 daemon 退出后要正确上报退出 |
 | **C** 混合（AgentDeck 会话之间走 B，和 hc 互通走 hc） | B 加 C′ | 两套地址空间 | 保留 | B 与 C′ 之和 | 两套语义，不推荐；除非用户要求“不装 hc 也能编排” |
 | **D** AgentDeck 只做 hc 终端的另一个前端 | 侧栏列出 hc agent（`events.subscribe` / `hc ls`），读屏、发消息、按键 | **不给 AgentDeck 会话任何编排能力**，只是旁观和操作 hc agent | 自身会话不变；hc agent 只有文本视图 | 纯文本版 2–4 周，带终端渲染更多 | 和 Herdr、Alma 重复；与 NORTH_STAR“不是通用多 agent 聊天界面”有张力 |
 
@@ -271,13 +277,20 @@ AgentDeck 里的 CC 会话不在 hc 终端内，没有 `HC_TERMINAL_ID`，但仍
   - 新增本地 IPC（Unix socket），供 bridge 回连。
   - CC 子进程环境注入 `HC_TERMINAL_ID=<代理>`。
   - 外来消息进入每会话 FIFO，turn 结束（Ready）后以 TurnStart 投递，不做中途注入。
-  - bridge 镜像状态（OSC 7501），并打印文本摘要供 `hc read`。
+  - bridge 镜像状态，用 OSC 7501 格式 `ESC]7501;state=<s>:app=agentdeck[:kind=permission|question]ESC\`（7.7 第 0 条）：
+    - 收到消息立刻上报 working。
+    - 有待决审批时上报 blocked，带 kind。
+    - 排队消息投递前先回到 idle 再切到 working，让 `turn` 计数与投递对齐。
+  - bridge 打印文本摘要，供 `hc read` 查看。
+  - bridge 切 raw 模式，并开启 bracketed paste。输入分三类：带 `from` 的信封、不带 `from` 的 `<hc>` note、裸文本，分别映射为不同的 origin。
 - 协议 v10：`UserMessage.origin`（来源地址和标签），可缺省，与 v9 兼容。
 - 桌面：用户气泡上显示来源标记。会话列表不变，本阶段子 agent 都是 hc 原生 TUI agent。
 - 离线验收（fake `claude` 加临时 `HC_SESSION`，沿用 `claude_code::session` 的 owner 测试方式）：
   1. `hc send <代理> msg` → daemon 发出带 origin 的 TurnStarted。
   2. turn 进行中再 send → 排队，在 TurnFinished 后投递。
-  3. 有待决审批时 `hc get <代理>` 显示 `blocked`，`kind=permission`。
+  3. 有待决审批时 `hc get <代理>` 显示 `blocked`，`kind=permission`；他人执行 `hc send` 退出码为 9。
+  3a. 会话忙时 `hc send --wait` 排队，返回时机对应的是它自己触发的那一轮（7.7 修订 1，未验证项）。
+  3b. 子终端退出的 `<hc>…</hc>` note 被投递为 origin=hc-note 的用户轮。
   4. fake `claude` 带注入的 `HC_TERMINAL_ID` 执行 `hc run` → 子终端 `parent` 是代理。
   5. daemon EOF 后代理终端退出，不残留。
 - 需授权的真实探针（1–2 条）：
@@ -304,6 +317,144 @@ AgentDeck 里的 CC 会话不在 hc 终端内，没有 `HC_TERMINAL_ID`，但仍
 3. **第 0 阶段是否授权**在 AgentDeck 里跑真实 CC 会话，用 Bash 调 hc 做一次单向编排试用？第一阶段的真实探针也需要同样授权。
 4. **持久化排在第二阶段还是更早？** 如果近期就要“lead 跑几个小时”，断线续接要提前。
 5. **子会话权限**：子 agent 能否用比父会话更宽的权限模式？spawn 本身是否需要额外确认（现在由 Bash 审批兜底）？
+
+### 7.7 机制补验（2026-12-07，`HC_SESSION=agentdeck-eval3`）
+
+**结论**
+
+- C′ 依赖的四项 hc 机制全部实测成立：
+  - 信封来源只取 `HC_TERMINAL_ID`。
+  - wait 按代理上报的状态返回。
+  - blocked 时父方会收到通知，其他人的 `send` 被拒。
+  - 只设 `HC_TERMINAL_ID=<代理>` 的进程起的子终端，`parent` 就是代理；子终端退出或 blocked 时，代理会收到 note。
+- 由此对设计有四点修订，见本节末尾和 7.5。
+
+**环境**
+
+- 临时 core，XDG 四个目录都在 `/tmp/hc-eval3` 下。
+- 探针是 python 程序：
+  - 先切 raw 模式，按 `\r` 切分输入，把收到的字节原样记进日志。
+  - 用 OSC 7501 上报状态。消息里含 `WORK n` 时上报 working，n 秒后回到 idle；`BLOCK` 时上报 blocked，带 `kind=permission`；`UNBLOCK` 时回到 idle；`RUN <cmd>` 时在本终端环境里执行命令。
+- 两个角色：`ext`（t4）扮演外部 agent，从实验 shell 启动；`proxy`（t5）扮演代理终端，由 ext 在自己终端内执行 `hc run` 启动。
+
+**0. OSC 7501 报文格式**
+
+二进制里只找到查询应答 `ESC]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth`，于是试了三种写法：
+
+```text
+printf 'ESC]7501;state=working:app=probe ESC\'   → hc get: {'app': 'probe', 'state': 'working'} reported=True
+printf 'ESC]7501;state=working;app=probe ESC\'   → status=None reported=False
+printf 'ESC]7501;working ESC\'                   → status=None reported=False
+```
+
+格式是 `key=value`，用冒号分隔，ST（`ESC \`）结尾。上报 `state=blocked:app=probe:kind=permission:msg=need approval` 后，`hc get` 返回 `{'app': 'probe', 'kind': 'permission', 'state': 'blocked'}`。`msg` 没有出现，原因未查。
+
+另外，本机 claude 2.1.336 二进制和 `~/.config/iterm2/cc-status` 钩子里都检索不到 `7501`，CC 终端的 `status.app=claude-code` 由谁上报仍未确认。
+
+**1. 信封与身份**
+
+终端内的环境变量（来自 ext 日志）：
+
+```text
+START env={"HC_SCOPE": "10827727593698-f4f6…", "HC_SESSION": "agentdeck-eval3", "HC_TERMINAL_ID": "t4",
+           "HC_TERMINAL_SOCKET": "/tmp/hc-eval3/runtime/herdr-core/agentdeck-eval3.sock"}
+```
+
+从实验 shell（不在任何终端内）向 proxy 发送，proxy 日志原样记录如下：
+
+| 发送方环境 | 命令 | proxy 收到的字节 |
+| --- | --- | --- |
+| 不设任何 HC_* | `hc send proxy "msg-a no-id"` | `b'msg-a no-id'` |
+| 只设 `HC_TERMINAL_ID=t4` | `HC_TERMINAL_ID=t4 hc send proxy "msg-b id-only"` | `b'<hc from="t4 ext">msg-b id-only</hc>'` |
+| `HC_TERMINAL_ID=t99`（不存在） | 同上 | `b'msg-c bogus-id'` |
+| `HC_TERMINAL_ID=t4` + `HC_SCOPE=bogus-scope` | 同上 | `b'<hc from="t4 ext">msg-e id+bad-scope</hc>'` |
+| `HC_TERMINAL_ID=t4` + ext 的真实 `HC_SCOPE` | 同上 | `b'<hc from="t4 ext">msg-f id+real-scope</hc>'` |
+| 只设真实 `HC_SCOPE` | 同上 | `b'msg-g scope-only'` |
+| ext 终端内部（完整环境） | `hc send ext "RUN hc send proxy 'msg-d from-inside-ext'"` | `b'<hc from="t4 ext">msg-d from-inside-ext</hc>'` |
+
+结论：
+
+- 信封的来源**只取 `HC_TERMINAL_ID`**，并解析成存活终端的“地址 + 名字”。id 不存在就不加信封。
+- `HC_SCOPE` 不参与身份判断，错误的值也照样加信封。
+- `HC_TERMINAL_SOCKET` 只决定连哪个 core：终端内执行 `hc server status` 返回的 core id 与临时 core 一致。
+- **只设 `HC_TERMINAL_ID` 的非终端进程，以该终端的身份发送**：同一用户的任何进程都能冒用任意存活终端的身份。C′ 正好依赖这一点，但它也意味着信封不是可信的认证。
+- 和 `agentdeck-eval2` 对照：当时目标从不上报 7501，同样带 `HC_TERMINAL_ID` 发送，收到的却是裸文本。因此**信封只对上报过 7501 的 agent 目标生成**。
+- 本次各消息都没有出现 `reach=` 属性。手册示例里出现它的条件未查明。
+
+**2. wait 与 send --wait**
+
+```text
+$ hc send --wait proxy "WORK 6"
+{"started":true,"status":"idle","turn":0,"wait":{"ended":true,"reason":"status","status":"idle","terminal":"t5","turn":1}}
+elapsed 6s
+$ hc send proxy "WORK 8"; sleep 1; hc wait proxy
+{"started":true,"status":"idle","turn":1}
+{"ended":true,"reason":"status","status":"idle","terminal":"t5","turn":2}
+wait elapsed 7s
+$ hc wait proxy          # 已经 idle
+{"ended":true,"reason":"status","status":"idle","terminal":"t5","turn":2}
+elapsed 0s
+```
+
+- 两者都按代理上报的 working→idle 返回，`turn` 每次离开 working 时加 1。
+- **副作用**：目标收到消息后如果不切到 working，`hc send` 会等约 5 秒，然后返回 `"started":false`。实测每条这样的消息耗时 5.2 秒。
+
+**3. blocked（kind=permission）**
+
+```text
+$ hc send proxy "BLOCK"
+$ hc get proxy   → {'app': 'probe', 'kind': 'permission', 'state': 'blocked'}
+$ HC_TERMINAL_ID=t4 hc send proxy "should be refused"
+{"error":{"hint":"typing would answer its dialog; read its screen first (hc read t5), or --force","kind":"blocked","message":"t5 is blocked (permission)"}}
+exit=9
+$ hc wait proxy   → {"ended":true,"reason":"status","status":"blocked",…}   elapsed 0s
+父方 ext 的输入（ext 日志）：
+RECV b'<hc>t5 proxy is blocked (permission). See: hc read t5</hc>'
+$ hc send --force proxy "UNBLOCK"   → 送达，状态回到 idle
+```
+
+- 他人的 `send` 被拒，退出码 9；`--force` 可以绕过。
+- `wait` 立即返回 `status:"blocked"`。
+- 父方在数秒内收到 note。note 的格式是 `<hc>…</hc>`，**不带 `from` 属性**。
+
+**4. 以代理身份起子终端**
+
+```text
+$ HC_TERMINAL_ID=t5 hc run --bg --name kid -- sh -c 'echo kid working; sleep 4; exit 3'
+{"address":"t6","name":"kid","parent":"t5",…}          # notify=true
+$ HC_TERMINAL_ID=t5 hc wait --children all
+{"children":[{"exit_code":3,"reason":"exit","terminal":"t6"}],"reason":"children","terminal":"t5"}   elapsed 4s
+→ 之后代理没有收到 t6 的退出 note：等待方已经拿到退出码，note 被省掉
+
+$ HC_TERMINAL_ID=t5 hc run --bg --name kid3 -- sh -c 'echo kid3; sleep 2; exit 5'   # 不等待
+代理输入：RECV b'<hc>t8 kid3 exited (exit 5). Last lines:\nkid3\nRead: hc read t8</hc>'
+
+$ HC_TERMINAL_ID=t5 hc run --bg --name kid2 -- python3 … agent.py kid2；hc send kid2 "WORK 2"
+→ 子终端 working→idle，代理没有收到 note
+$ hc send kid2 "BLOCK"
+代理输入：RECV b'<hc>t7 kid2 is blocked (permission). See: hc read t7</hc>'
+```
+
+- 子终端的 `parent` 就是代理，`hc ls --all` 显示 `t6 kid finished t5 3`、`t8 kid3 finished t5 5`。
+- 退出和 blocked 都会以 `<hc>…</hc>` 的形式**作为粘贴文本加回车**送进代理的输入。note 里含 `\n`，以 `\r` 结尾。
+- 子终端正常 working→idle 不发 note，与手册“notifies you when a child cannot report (blocked, error, exited)”一致。
+- note 的延迟约 5–13 秒，没有精确计时。
+
+**对 C′ 设计的修订**
+
+1. **代理收到消息必须立刻上报 working。**
+   - 否则发送方每条消息都要白等约 5 秒，还会拿到 `started:false`。
+   - 会话忙时消息先排队，代理本来就是 working。这时 `send --wait` 等的是“当前这一轮”结束，还是“这条消息触发的那一轮”结束，**没有验证**。
+   - 建议排队投递后，代理先短暂上报 idle 再切回 working，保证 `turn` 计数与投递对齐。这一条要写进第一阶段的离线验收。
+2. **代理要区分三类输入。**
+   - 带 `from` 的消息：来自其他 agent，`origin` 取信封里的地址和名字。
+   - 不带 `from` 的 `<hc>…</hc>`：hc 系统 note，即子终端退出或 blocked。
+   - 裸文本：来自人或未设身份的进程。
+   - 这三类都作为带来源的用户轮投递。消息可能多行，以 Enter 结束。建议代理开启 bracketed paste，用来界定一条消息的边界（hc 是否会包裹，**未验证**）。
+3. **会话有待决审批时，代理上报 `state=blocked:kind=permission`，提问用 `kind=question`。**
+   效果：父方自动收到通知，其他人的 `send` 被拒（hc 自带的保护），`wait` 立即返回。审批本身仍在 AgentDeck 的审批卡里处理。
+4. **信封不能当认证用。** 同一用户的任何进程设了 `HC_TERMINAL_ID` 就能冒名。UI 上的来源只表示“hc 声称的来源”，注入的内容仍按不可信处理。
+5. **AgentDeck 里的 agent 如果自己执行了 `hc wait --children`**，hc 会省掉对应子终端的退出 note，不会重复投递。如果没等，子终端结束后会以 note 形式进入会话。两条路径都不用额外处理。
 
 ## 附：本次实测与依据命令（第一轮；第二轮依据见第 7 节各表）
 
