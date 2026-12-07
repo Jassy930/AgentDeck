@@ -638,6 +638,7 @@ case "$1" in
   kill) kill "$(cat "$d/$2/pid")" 2>/dev/null; exit 0;;
   run)
     while [ "$1" != "--" ]; do shift; done; shift
+    prev=; for a in "$@"; do [ "$prev" = --ticket-file ] && cp "$a" "$d/ticket.seen"; prev=$a; done
     n=1; while [ -e "$d/t$n" ]; do n=$((n+1)); done
     t="$d/t$n"; mkdir "$t"; mkfifo "$t/in"
     # 先占住 FIFO（bridge 继承 fd 3）：预塞的粘贴不会因暂时没有打开者而丢掉。
@@ -884,15 +885,32 @@ fn fake_hc_second_connection_cannot_replace_bound_bridge() {
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap()
         .to_string();
-    // argv 里只有凭据文件路径（`hc get` 能看到 argv），握手后文件已删除。
-    if let Some(ticket_file) = calls
+    // argv 里只有凭据文件路径（`hc get` 能看到 argv），握手后文件已删除；路径本身不是凭据。
+    let ticket_stem = calls
         .split("--ticket-file ")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
-    {
-        assert!(!Path::new(ticket_file).exists());
-    }
-    for ticket in ["", "guess", "0123456789abcdef0123456789abcdef"] {
+        .map(|path| {
+            assert!(!Path::new(path).exists());
+            Path::new(path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    let ticket = std::fs::read_to_string(hc.dir.join("ticket.seen")).unwrap();
+    assert!(
+        !ticket.is_empty() && !calls.contains(ticket.trim()),
+        "ticket leaked into argv"
+    );
+    assert_ne!(ticket.trim(), ticket_stem);
+    for ticket in [
+        "",
+        "guess",
+        "0123456789abcdef0123456789abcdef",
+        ticket_stem.as_str(),
+    ] {
         let mut stream = UnixStream::connect(&socket).unwrap();
         writeln!(stream, "{}", json!({"hello": "s1", "ticket": ticket})).unwrap();
         writeln!(stream, "{}", json!({"message": "ECHO hijack"})).unwrap();
