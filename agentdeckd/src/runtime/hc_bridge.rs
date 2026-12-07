@@ -660,15 +660,21 @@ pub struct ProxyEnv {
     pub hc: PathBuf,
 }
 
-/// CC 进程里 `hc` 启动脚本要执行的入口（绝对路径），每个会话各自一份。
-pub const HC_EXE_ENV: &str = "AGENTDECK_HC_EXE";
+pub use crate::hc_locate::HC_EXE_ENV;
 
-/// 私有 `bin/hc`：执行本进程环境里的入口并透传参数。脚本内容固定，不随会话的选择变化；
-/// 入口自己的 `$0` 是原路径，按自身位置找配套文件的入口脚本照常工作。
-const HC_LAUNCHER: &str = "#!/bin/sh\n\
-# AgentDeck: run this session's hc entry (set per CC process).\n\
-[ -n \"$AGENTDECK_HC_EXE\" ] || { echo 'agentdeck: AGENTDECK_HC_EXE is not set' >&2; exit 127; }\n\
-exec \"$AGENTDECK_HC_EXE\" \"$@\"\n";
+/// 私有 `bin/hc`：执行本进程环境里的入口（[`HC_EXE_ENV`]）并透传参数。脚本内容固定，不随会话的
+/// 选择变化；入口自己的 `$0` 是原路径，按自身位置找配套文件的入口脚本照常工作。入口指回脚本
+/// 自己时报错退出，不空转。带 [`crate::hc_locate::LAUNCHER_MARK`]，嵌套启动时可被认出。
+fn hc_launcher() -> String {
+    format!(
+        "#!/bin/sh\n{mark}\n\
+[ -n \"${env}\" ] || {{ echo 'agentdeck: {env} is not set' >&2; exit 127; }}\n\
+[ \"${env}\" -ef \"$0\" ] && {{ echo 'agentdeck: {env} points at this launcher' >&2; exit 126; }}\n\
+exec \"${env}\" \"$@\"\n",
+        mark = crate::hc_locate::LAUNCHER_MARK,
+        env = HC_EXE_ENV,
+    )
+}
 
 /// sessionId → 代理身份。
 /// ponytail: 进程级表，避免为几个环境变量改 Agent trait；需要按会话传更多运行参数时再改签名。
@@ -688,6 +694,34 @@ pub fn action_withdrawn(session_id: &SessionId, request_id: &str) {
     let inner = ACTIVE.lock().unwrap().upgrade();
     if let Some(inner) = inner {
         inner.update(session_id, &mut |state| state.withdrawn(request_id));
+    }
+}
+
+/// 用本会话将得到的环境实际执行一次启动脚本：`hc --version` 要成功并报出 hc 版本。
+async fn launcher_runs(bin: &Path, hc: &Path) -> Result<(), String> {
+    let launcher = bin.join("hc");
+    let output = tokio::time::timeout(
+        HC_TIMEOUT,
+        tokio::process::Command::new(&launcher)
+            .arg("--version")
+            .env(HC_EXE_ENV, hc)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("{} --version 超时", launcher.display()))?
+    .map_err(|error| format!("{} 执行不了：{error}", launcher.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match crate::hc_locate::hc_version(stdout.lines().next().unwrap_or("")) {
+        Ok(_) if output.status.success() => Ok(()),
+        _ => Err(format!(
+            "{} --version 失败（{}）：{}",
+            launcher.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
     }
 }
 
@@ -800,10 +834,15 @@ impl HcBridge {
         let Some(hc) = self.ready().await else {
             return false;
         };
-        // 启动脚本准备不好就不起代理，会话按基础会话启动。
+        // 启动脚本准备不好、或按本会话环境执行不了（如 TMPDIR 所在文件系统禁止执行），
+        // 就不起代理，会话按基础会话启动。
         let Some(bin) = Self::launcher(&self.inner.dir) else {
             return false;
         };
+        if let Err(reason) = launcher_runs(&bin, &hc).await {
+            crate::diag::log("hc_bridge_unavailable", &reason);
+            return false;
+        }
         let session_id = &start.session_id;
         let ticket = uuid::Uuid::new_v4().simple().to_string();
         let (bound_tx, bound_rx) = oneshot::channel();
@@ -938,7 +977,7 @@ impl HcBridge {
         }
     }
 
-    /// 私有目录里的固定 `hc` 启动脚本（见 [`HC_LAUNCHER`]），返回它所在的目录。
+    /// 私有目录里的固定 `hc` 启动脚本（见 [`hc_launcher`]），返回它所在的目录。
     /// 先写临时名再 rename，运行中的会话不会碰上脚本缺失或写了一半的瞬间。
     #[cfg(unix)]
     fn launcher(dir: &Path) -> Option<PathBuf> {
@@ -946,7 +985,7 @@ impl HcBridge {
         let bin = dir.join("bin");
         let tmp = bin.join(format!(".hc-{}", uuid::Uuid::new_v4().simple()));
         let written = std::fs::create_dir_all(&bin)
-            .and_then(|()| std::fs::write(&tmp, HC_LAUNCHER))
+            .and_then(|()| std::fs::write(&tmp, hc_launcher()))
             .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
             .and_then(|()| std::fs::rename(&tmp, bin.join("hc")));
         match written {
