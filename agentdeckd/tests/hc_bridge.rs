@@ -874,12 +874,23 @@ fn fake_hc_external_input_reaches_cc_wrapped() {
     assert_eq!(daemon.close(), 0);
 }
 
-/// 评审 #2：同账户的第二条连接不能顶掉已绑定的代理——没有凭据、猜错凭据，
-/// 以及（凭据文件可读时）带着正确凭据但代理已绑定，都一样被拒。
+/// 冒名连接：握手后什么也收不到，它发的消息也不会被投递。
+fn hijack(socket: &str, ticket: &str) {
+    use std::io::Read;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    writeln!(stream, "{}", json!({"hello": "s1", "ticket": ticket})).unwrap();
+    writeln!(stream, "{}", json!({"message": "ECHO hijack"})).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut rest = String::new();
+    let _ = stream.read_to_string(&mut rest);
+    assert_eq!(rest, "", "rejected connection must get nothing");
+}
+
+/// 评审 #2：同账户的第二条连接（没有或猜错凭据）不能顶掉已绑定的代理。
 #[test]
 fn fake_hc_second_connection_cannot_replace_bound_bridge() {
-    use std::io::Read;
-    use std::os::unix::net::UnixStream;
     let (hc, _) = FakeHc::new("h2", "hc", true);
     let mut daemon = hc.daemon(&[]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
@@ -890,28 +901,8 @@ fn fake_hc_second_connection_cannot_replace_bound_bridge() {
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap()
         .to_string();
-    let mut tickets = vec![
-        String::new(),
-        "guess".into(),
-        "0123456789abcdef0123456789abcdef".into(),
-    ];
-    // 正确凭据：只在 fake hc 截到了凭据文件时才有（修复前没有凭据，这一项自然缺席）。
-    tickets.extend(std::fs::read_to_string(hc.dir.join("ticket.seen")).ok());
-    for ticket in &tickets {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        writeln!(
-            stream,
-            "{}",
-            json!({"hello": "s1", "ticket": ticket.trim()})
-        )
-        .unwrap();
-        writeln!(stream, "{}", json!({"message": "ECHO hijack"})).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut rest = String::new();
-        let _ = stream.read_to_string(&mut rest);
-        assert_eq!(rest, "", "rejected connection must get nothing");
+    for ticket in ["", "guess", "0123456789abcdef0123456789abcdef"] {
+        hijack(&socket, ticket);
     }
     assert!(hc.alive(1), "original bridge exited");
     hc.paste(1, "ECHO still here");
@@ -926,7 +917,7 @@ fn fake_hc_second_connection_cannot_replace_bound_bridge() {
 }
 
 /// 评审 #2（凭据传递）：argv 里只有凭据文件路径（`hc get` 能看到 argv），文件名不是凭据，
-/// 握手后文件已删除，凭据本身不出现在任何调用参数里。
+/// 握手后文件已删除，凭据本身不出现在任何调用参数里；已绑定后正确凭据也不能再用。
 #[test]
 fn fake_hc_ticket_stays_out_of_argv() {
     let (hc, _) = FakeHc::new("h2t", "hc", true);
@@ -950,6 +941,17 @@ fn fake_hc_ticket_stays_out_of_argv() {
         Path::new(&path).file_stem().unwrap().to_string_lossy(),
         ticket
     );
+    // 凭据是一次性的：代理已绑定后，带着正确凭据的连接也被拒。
+    let socket = calls
+        .split("--socket ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap();
+    hijack(socket, ticket);
+    assert!(hc.alive(1), "original bridge exited");
+    hc.paste(1, "ECHO still here");
+    assert_eq!(delivered(&mut daemon, 1)["item"]["text"], "ECHO still here");
+    assert!(!daemon.seen.iter().any(|e| e.to_string().contains("hijack")));
     assert_eq!(daemon.close(), 0);
 }
 
@@ -1059,6 +1061,18 @@ fn fake_hc_core_discovery_and_minimum_version() {
         json!({"core": exe}).to_string(),
     )
     .unwrap();
+    // CC 自己的 PATH 上另有一份 hc（诱饵）：回信不能落到它头上。
+    let decoy = hc.dir.join("bin/hc");
+    std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &decoy,
+        "#!/bin/sh\necho decoy >> \"$FAKE_HC_DIR/calls.log\"\nexit 1\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut daemon = hc.daemon(&[]);
     daemon.start_cc_session("s1", &hc.dir.join("work"));
     assert!(hc.calls().contains("run "), "{}", hc.calls());
@@ -1073,19 +1087,17 @@ fn fake_hc_core_discovery_and_minimum_version() {
     });
     assert_eq!(ran["item"]["text"], "ran: sent");
     assert!(
-        hc.calls().contains("send t9 hi\nsend-from=t1\n"),
+        hc.calls().contains("send t9 hi\nsend-from=t1\n") && !hc.calls().contains("decoy"),
         "{}",
         hc.calls()
     );
     assert_eq!(daemon.close(), 0);
 }
 
-/// 复审 #4：daemon 与机器页同一套发现规则。失效的配置项（没有执行权限）被跳过、改用 PATH 上的；
-/// `HC_INSTALL_DIR` 与登录 shell 的 PATH 也算候选。
+/// 复审 #4：daemon 与机器页同一套发现规则。失效的配置项（没有执行权限）被跳过、改用 PATH 上的。
 #[test]
-fn fake_hc_discovery_skips_broken_candidates_like_machine_page() {
+fn fake_hc_discovery_skips_a_broken_configured_core() {
     use std::os::unix::fs::PermissionsExt;
-    // 配置指向一份不可执行的 core；PATH 上的 hc 可用。
     let (hc, _) = FakeHc::new("d1", "hc", true);
     let broken = hc.dir.join("broken/herdr-core");
     std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
@@ -1103,26 +1115,64 @@ fn fake_hc_discovery_skips_broken_candidates_like_machine_page() {
     assert!(hc.calls().contains("run "), "{}", hc.calls());
     assert!(hc.alive(1));
     assert_eq!(daemon.close(), 0);
-    drop(hc);
-    // 不在 PATH，分别由 HC_INSTALL_DIR 和登录 shell 的 PATH 找到。
-    for tag in ["d2", "d3"] {
-        let (hc, exe) = FakeHc::new(tag, "herdr-core", false);
-        let core = exe.parent().unwrap().to_string_lossy().into_owned();
-        let shell = hc.dir.join("login-shell");
-        std::fs::write(&shell, format!("#!/bin/sh\necho '{core}:/usr/bin:/bin'\n")).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let shell = shell.to_string_lossy().into_owned();
-        let extra = if tag == "d2" {
-            [("HC_INSTALL_DIR", core.as_str())]
-        } else {
-            [("SHELL", shell.as_str())]
-        };
-        let mut daemon = hc.daemon(&extra);
-        daemon.start_cc_session("s1", &hc.dir.join("work"));
-        assert!(hc.calls().contains("run "), "{tag}: {}", hc.calls());
-        assert!(hc.alive(1));
-        assert_eq!(daemon.close(), 0);
-    }
+}
+
+/// 不在 PATH 的 hc，经登录 shell 的 PATH（`via_shell`）或 `HC_INSTALL_DIR` 找到。
+fn found_outside_path(tag: &str, via_shell: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (hc, exe) = FakeHc::new(tag, "herdr-core", false);
+    let core = exe.parent().unwrap().to_string_lossy().into_owned();
+    let shell = hc.dir.join("login-shell");
+    std::fs::write(&shell, format!("#!/bin/sh\necho '{core}:/usr/bin:/bin'\n")).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shell = shell.to_string_lossy().into_owned();
+    let extra = if via_shell {
+        [("SHELL", shell.as_str())]
+    } else {
+        [("HC_INSTALL_DIR", core.as_str())]
+    };
+    let mut daemon = hc.daemon(&extra);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
+    assert!(hc.alive(1));
+    assert_eq!(daemon.close(), 0);
+}
+
+#[test]
+fn fake_hc_discovery_uses_hc_install_dir() {
+    found_outside_path("d2", false);
+}
+
+#[test]
+fn fake_hc_discovery_uses_login_shell_path() {
+    found_outside_path("d3", true);
+}
+
+/// 登录 shell 留下占着 stdout 的后台进程时，发现按期限放弃，会话照常启动、照常干活。
+#[test]
+fn fake_hc_hanging_login_shell_does_not_block_session_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hc, _) = FakeHc::new("d4", "herdr-core", false);
+    let shell = hc.dir.join("login-shell");
+    std::fs::write(&shell, "#!/bin/sh\nsleep 60 &\necho /usr/bin:/bin\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shell = shell.to_string_lossy().into_owned();
+    let mut daemon = hc.daemon(&[("SHELL", shell.as_str())]);
+    let started = Instant::now();
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    daemon.send(json!({
+        "command": "turnStart", "sessionId": "s1", "turnId": "t1", "prompt": "RUN echo alive",
+    }));
+    let ran = daemon.expect("RUN output", |e| {
+        e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
+    });
+    assert_eq!(ran["item"]["text"], "ran: alive");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(daemon.close(), 0);
 }
 
 /// 评审 #7 / #8 / #10 在真实 bridge 进程上：本测试充当 daemon。
