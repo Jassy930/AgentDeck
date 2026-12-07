@@ -1,14 +1,14 @@
 //! 机器页的 herdr-core 安装。保存用户的绝对入口，升级时仍通过同一个入口复核。
+#[path = "../../agentdeckd/src/hc_locate.rs"]
+mod hc_locate;
 mod remote;
 #[cfg(all(test, unix))]
 mod tests;
 
-use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use semver::Version;
-use serde_json::Value;
 
 use crate::platform;
 
@@ -111,108 +111,40 @@ fn output(cmd: &mut Command) -> Result<String, String> {
 }
 
 fn exe(name: &str) -> String {
-    format!("{name}{}", env::consts::EXE_SUFFIX)
+    hc_locate::exe(name)
 }
 
-fn env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn home() -> PathBuf {
+    platform::home_dir().unwrap_or_default()
 }
 
 fn install_dir() -> Option<PathBuf> {
-    env_path("HC_INSTALL_DIR")
-        .or_else(|| {
-            if cfg!(windows) {
-                env_path("LOCALAPPDATA").map(|p| p.join("Programs/herdr-core"))
-            } else {
-                platform::home_dir().map(|p| p.join(".local/bin"))
-            }
-        })
-        .and_then(|p| std::path::absolute(p).ok())
-}
-
-fn configured_core(config: &Path, home: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(config.join("settings.json")).ok()?;
-    let settings: Value = serde_json::from_slice(&bytes).ok()?;
-    let setting = Path::new(settings["core"].as_str()?);
-    Some(if let Ok(rel) = setting.strip_prefix("~") {
-        home.join(rel)
-    } else {
-        config.join(setting)
-    })
+    hc_locate::install_dir(&home())
 }
 
 fn detect() -> Option<Installed> {
-    let home = platform::home_dir().unwrap_or_default();
-    let config = env_path("HERDR_APP_HOME").unwrap_or_else(|| {
-        env_path("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("herdr-app")
-    });
-    if let Some(found) = configured_core(&config, &home).and_then(|p| inspect(&p)) {
-        return Some(found);
-    }
-    let in_dirs = |dirs: Vec<PathBuf>| {
-        dirs.into_iter().find_map(|dir| {
-            ["herdr-core", "hc"]
-                .into_iter()
-                .find_map(|name| inspect(&dir.join(exe(name))))
-        })
-    };
-    if let Some(found) =
-        in_dirs(env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect())
-    {
-        return Some(found);
-    }
-    #[cfg(unix)]
-    if let Some(path) = env_path("SHELL")
-        .and_then(|shell| output(platform::command(shell).args(["-lc", "printenv PATH"])).ok())
-        && let Some(found) = in_dirs(env::split_paths(&path).collect())
-    {
-        return Some(found);
-    }
-    let mut dirs: Vec<_> = install_dir().into_iter().collect();
-    #[cfg(unix)]
-    dirs.extend([
-        home.join(".local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".local/share/mise/shims"),
-        home.join(".nix-profile/bin"),
-        home.join(".cargo/bin"),
-    ]);
-    #[cfg(target_os = "macos")]
-    dirs.push(home.join(".local/share/herdr-core/current/Contents/MacOS"));
-    #[cfg(windows)]
-    dirs.extend(env_path("LOCALAPPDATA").map(|p| p.join("Programs/herdr-core")));
-    in_dirs(dirs)
-}
-
-fn hc_version(raw: &str) -> Result<Version, String> {
-    raw.trim()
-        .strip_prefix("hc ")
-        .and_then(|v| Version::parse(v).ok())
-        .ok_or_else(|| format!("无法识别 hc 版本：{raw}"))
+    hc_locate::find(&home(), &|program| platform::command(program)).map(installed)
 }
 
 fn inspect(path: &Path) -> Option<Installed> {
-    let path = std::path::absolute(path).ok()?;
-    if !path.is_file() {
-        return None;
-    }
-    let version = hc_version(&output(platform::command(&path).arg("--version")).ok()?).ok()?;
-    let resolved = path.canonicalize().ok()?;
-    let hint = update_hint(
-        &path.to_string_lossy(),
+    hc_locate::inspect(path, &|program| platform::command(program)).map(installed)
+}
+
+fn installed(found: hc_locate::Found) -> Installed {
+    let resolved = found
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| found.path.clone());
+    let update_hint = update_hint(
+        &found.path.to_string_lossy(),
         &resolved.to_string_lossy(),
         replaceable(&resolved),
     );
-    Some(Installed {
-        path,
-        version,
-        update_hint: hint,
-    })
+    Installed {
+        path: found.path,
+        version: found.version,
+        update_hint,
+    }
 }
 
 // 与 hc 的 installed_by_path 一致：归属按实体路径，替换权限看父目录。

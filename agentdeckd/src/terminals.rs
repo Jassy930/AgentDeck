@@ -6,9 +6,10 @@
 
 use agentdeck_protocol::{AgentKind, ProtocolError, TerminalInfo, ThreadId};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// 明显短于桌面 40 秒的请求超时：hc 卡住时 daemon 先回错误，连接不受影响。
@@ -22,58 +23,38 @@ fn failure(message: impl Into<String>) -> ProtocolError {
     }
 }
 
-/// 本机的 hc 程序，与桌面机器页（`agentdeck-desktop/src/hc_install.rs` 的 `detect`）同一套规则：
-/// Herdr 设置里的 `core` 路径优先，再按目录顺序找 `herdr-core` / `hc`（PATH，然后是常见安装目录）。
-/// 桌面那边另会读登录 shell 的 PATH；daemon 由桌面启动，继承的 PATH 已前置 `~/.local/bin`。
-pub fn hc_executable() -> Option<PathBuf> {
-    let env_path = |key: &str| {
-        std::env::var_os(key)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
+/// 本机的 hc 程序，与桌面机器页同一套规则（[`crate::hc_locate`]：候选顺序、`--version` 判定、
+/// `HC_INSTALL_DIR`、登录 shell PATH）。探测要起进程，放到阻塞线程；结果缓存 [`LOCATE_TTL`]，
+/// 只读终端列表被轮询时不必每次都探测。
+pub async fn hc_executable() -> Option<PathBuf> {
+    static CACHE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    if let Some((at, found)) = &*CACHE.lock().unwrap()
+        && at.elapsed() < LOCATE_TTL
+    {
+        return found.clone();
+    }
     let home = crate::platform::home_dir().unwrap_or_default();
-    let config = env_path("HERDR_APP_HOME").unwrap_or_else(|| {
-        env_path("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("herdr-app")
-    });
-    let configured = std::fs::read(config.join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|settings| settings["core"].as_str().map(PathBuf::from))
-        .map(|setting| match setting.strip_prefix("~") {
-            Ok(rel) => home.join(rel),
-            Err(_) => config.join(setting),
-        });
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    #[cfg(unix)]
-    dirs.extend([
-        home.join(".local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".local/share/mise/shims"),
-        home.join(".nix-profile/bin"),
-        home.join(".cargo/bin"),
-    ]);
-    #[cfg(target_os = "macos")]
-    dirs.push(home.join(".local/share/herdr-core/current/Contents/MacOS"));
-    #[cfg(windows)]
-    dirs.extend(env_path("LOCALAPPDATA").map(|p| p.join("Programs/herdr-core")));
-    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    configured
-        .into_iter()
-        .chain(
-            dirs.iter()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .flat_map(|dir| ["herdr-core", "hc"].map(|name| dir.join(exe(name)))),
-        )
-        .find(|path| path.is_file())
+    let found = tokio::task::spawn_blocking(move || {
+        crate::hc_locate::find(&home, &probe_command).map(|found| found.path)
+    })
+    .await
+    .ok()
+    .flatten();
+    *CACHE.lock().unwrap() = Some((Instant::now(), found.clone()));
+    found
 }
 
-fn hc(args: &[&str], stdin: Stdio) -> Result<crate::process::Child, ProtocolError> {
-    let exe = hc_executable().ok_or_else(|| failure("这台机器上没有 hc"))?;
+const LOCATE_TTL: Duration = Duration::from_secs(30);
+
+fn probe_command(program: &std::ffi::OsStr) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
+
+fn hc(exe: &Path, args: &[&str], stdin: Stdio) -> Result<crate::process::Child, ProtocolError> {
     let mut command = tokio::process::Command::new(exe);
     command
         .args(args)
@@ -86,10 +67,10 @@ fn hc(args: &[&str], stdin: Stdio) -> Result<crate::process::Child, ProtocolErro
 
 /// 当前 agent 终端；没装 hc 时为空。
 pub async fn list() -> Result<Vec<TerminalInfo>, ProtocolError> {
-    if hc_executable().is_none() {
+    let Some(exe) = hc_executable().await else {
         return Ok(Vec::new());
-    }
-    let result = tokio::time::timeout(HC_TIMEOUT, list_via_connect())
+    };
+    let result = tokio::time::timeout(HC_TIMEOUT, list_via_connect(&exe))
         .await
         .map_err(|_| failure("hc 列表超时"))??;
     Ok(parse_terminals(
@@ -99,8 +80,8 @@ pub async fn list() -> Result<Vec<TerminalInfo>, ProtocolError> {
 }
 
 /// `hc connect` 一次取全量（`hc ls --json` 不带 labels、status.kind 和前台进程）。
-async fn list_via_connect() -> Result<Value, ProtocolError> {
-    let mut child = hc(&["connect"], Stdio::piped())?;
+async fn list_via_connect(exe: &Path) -> Result<Value, ProtocolError> {
+    let mut child = hc(exe, &["connect"], Stdio::piped())?;
     let mut stdin = child.stdin.take().ok_or_else(|| failure("hc 没有 stdin"))?;
     stdin
         .write_all(
@@ -141,11 +122,11 @@ async fn list_via_connect() -> Result<Value, ProtocolError> {
 
 /// 一个终端当前的屏幕文本。
 pub async fn read(terminal: &str) -> Result<String, ProtocolError> {
-    if hc_executable().is_none() {
-        return Err(failure("这台机器上没有 hc"));
-    }
+    let exe = hc_executable()
+        .await
+        .ok_or_else(|| failure("这台机器上没有 hc"))?;
     tokio::time::timeout(HC_TIMEOUT, async {
-        let mut child = hc(&["read", terminal, "--json"], Stdio::null())?;
+        let mut child = hc(&exe, &["read", terminal, "--json"], Stdio::null())?;
         let mut out = Vec::new();
         if let Some(mut stdout) = child.stdout.take() {
             stdout

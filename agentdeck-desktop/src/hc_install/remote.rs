@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use semver::Version;
 use serde_json::{Value, json};
 
-use super::{MIN_VERSION, checked, hc_version, output, update_hint};
+use super::hc_locate::hc_version;
+use super::{MIN_VERSION, checked, output, update_hint};
 use crate::platform;
 
 #[derive(Clone, Debug)]

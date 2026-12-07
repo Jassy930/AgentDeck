@@ -10,6 +10,7 @@ pub mod agent;
 pub mod claude_code;
 pub mod codex;
 pub mod diag;
+pub mod hc_locate;
 pub mod ipc;
 pub(crate) mod platform;
 pub(crate) mod process;
