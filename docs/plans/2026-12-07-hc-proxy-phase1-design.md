@@ -220,3 +220,4 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 
 - 真实 hc 互通（连同启动失败不残留）：原样 3 次；“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过（包装日志确认两种延迟各生效 6 次）。验收第 4 步断言 CC 里的 `hc` 解析到私有 `bin/hc` 启动脚本，且经它开出的子终端 parent 是代理。事后用户的 core 里没有 `agentdeck.session` 终端，`$TMPDIR` 下没有残留的 `agentdeck-hc-<pid>`。
 - 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（v11）、`cargo test -p agentdeck-desktop`（126）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh`、`cargo fmt --check` 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过。clippy 在本轮改动处没有新增告警（`hc_bridge::Effect` 的 `large_enum_variant` 自第一阶段起就有）。未跑 Swift / iOS（本轮未改）。
+- 补测与说明调整后，在最终提交上重跑：离线门禁通过，真实 hc 互通原样 1 次通过。一次门禁后 `/private/tmp` 下曾残留 fake hc 夹具目录，里面只有 daemon 的 `agentdeck` 数据目录（诊断日志完整、以 `daemon_stop` 结尾）。没查清根因，只给夹具清理加了重试；之后的门禁没有残留。
