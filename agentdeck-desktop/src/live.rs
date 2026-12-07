@@ -69,6 +69,8 @@ pub enum Activity {
 }
 
 pub struct LiveTurn {
+    /// 本地发起的轮次用自己生成的 id，外部投递的用事件里的 id；事件按它归到对应轮次。
+    turn_id: TurnId,
     prompt: String,
     /// 会话外投递进来的一轮（hc 代理）；本地输入为 `None`。
     origin: Option<MessageOrigin>,
@@ -350,6 +352,7 @@ impl LiveSession {
         self.error = None;
         let (thumbnails, images): (Vec<_>, Vec<_>) = images.into_iter().unzip();
         self.turns.push(LiveTurn {
+            turn_id: turn_id.clone(),
             prompt: prompt.clone(),
             origin: None,
             images: thumbnails,
@@ -488,10 +491,20 @@ impl LiveSession {
         match event {
             ServerEvent::SessionStarted { .. } => self.started = true,
             ServerEvent::TurnStarted { turn_id, .. } => {
-                if self.pending.as_ref() == Some(&turn_id) {
-                    self.pending = None;
+                if self.pending.as_ref() != Some(&turn_id) {
+                    return false;
                 }
-                return false;
+                self.pending = None;
+                if self.running.as_ref() == Some(&turn_id) {
+                    return false;
+                }
+                // 外部轮先跑完，daemon 随后接受了本地这一轮：恢复它为活动轮，挪到最后显示。
+                if let Some(index) = self.turns.iter().rposition(|turn| turn.turn_id == turn_id) {
+                    let mut turn = self.turns.remove(index);
+                    turn.finished = false;
+                    self.turns.push(turn);
+                }
+                self.running = Some(turn_id);
             }
             ServerEvent::SessionCapabilities { capabilities, .. } => {
                 self.capabilities = Some(capabilities);
@@ -508,8 +521,9 @@ impl LiveSession {
                 ..
             } => {
                 self.finish_turn();
-                self.running = Some(turn_id);
+                self.running = Some(turn_id.clone());
                 self.turns.push(LiveTurn {
+                    turn_id,
                     prompt: text,
                     origin,
                     images: Vec::new(),
@@ -522,8 +536,19 @@ impl LiveSession {
                 item: AgentItem::UserMessage { .. },
                 ..
             } => return false,
-            ServerEvent::AgentItem { item_id, item, .. } => {
-                let Some(turn) = self.turns.last_mut() else {
+            ServerEvent::AgentItem {
+                turn_id,
+                item_id,
+                item,
+                ..
+            } => {
+                // 归到同 id 的轮次；对不上（旧 daemon、测试夹具）时挂在最后一轮。
+                let index = self
+                    .turns
+                    .iter()
+                    .rposition(|turn| turn.turn_id == turn_id)
+                    .or(self.turns.len().checked_sub(1));
+                let Some(turn) = index.map(|index| &mut self.turns[index]) else {
                     return false;
                 };
                 match turn.items.iter_mut().find(|(id, _)| *id == item_id) {
@@ -1409,6 +1434,88 @@ mod tests {
         send(&mut live, "again");
         live.apply(error("turn-already-running"));
         assert_eq!(live.running, None);
+    }
+
+    /// 复审 #1：外部轮先结束，daemon 随后接受了本地发送：本地轮恢复为活动轮，
+    /// 回复挂在本地轮下，取消目标是本地轮，输入框保持禁用。
+    #[test]
+    fn local_send_accepted_after_delivered_turn_becomes_active_again() {
+        use agentdeck_protocol::MessageOriginKind;
+        let mut live = session();
+        send(&mut live, "first");
+        let started = |turn: &str| ServerEvent::TurnStarted {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId(turn.into()),
+        };
+        let reply = |turn: &str, id: &str, text: &str| ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId(turn.into()),
+            item_id: id.into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::AssistantMessage {
+                text: text.into(),
+                meta: AgentItemMeta::default(),
+            },
+        };
+        live.apply(ServerEvent::SessionStarted {
+            session_id: SessionId("s".into()),
+            thread_id: Some(ThreadId("thread".into())),
+            agent_kind: AgentKind::ClaudeCode,
+        });
+        live.apply(started(&live.running.clone().unwrap().0));
+        live.apply(finished(TurnOutcome::Succeeded));
+        let ClientCommand::TurnStart { turn_id: local, .. } = send(&mut live, "local") else {
+            panic!("expected TurnStart");
+        };
+        // daemon 先投递并跑完了一轮外部消息，之后才处理本地 TurnStart。
+        live.apply(ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId("hc-x-1".into()),
+            item_id: "hc-x-1-user".into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::UserMessage {
+                text: "from hc".into(),
+                images: Vec::new(),
+                origin: Some(MessageOrigin {
+                    kind: MessageOriginKind::External,
+                    address: None,
+                    name: None,
+                }),
+                meta: AgentItemMeta::default(),
+            },
+        });
+        live.apply(reply("hc-x-1", "m1", "external reply"));
+        live.apply(finished(TurnOutcome::Succeeded));
+        assert_eq!(live.running, None);
+        assert!(live.apply(started(&local.0)));
+        assert_eq!(live.running, Some(local.clone()));
+        assert!(!live.can_send(None), "the accepted local turn is running");
+        assert!(matches!(
+            live.cancel(),
+            Some(ClientCommand::TurnCancel { turn_id, .. }) if turn_id == local
+        ));
+        live.apply(reply(&local.0, "m2", "local reply"));
+        let turns = live.turns();
+        let texts = |i: usize| -> Vec<String> {
+            turns[i]
+                .0
+                .items
+                .iter()
+                .map(|item| match item {
+                    AgentItem::UserMessage { text, .. }
+                    | AgentItem::AssistantMessage { text, .. } => text.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        assert_eq!(texts(turns.len() - 2), ["from hc", "external reply"]);
+        assert_eq!(texts(turns.len() - 1), ["local", "local reply"]);
     }
 
     #[test]

@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agentdeck_protocol::{
-    AgentKind, ClientCommand, HistoryListItem, HistoryReply, HistoryRequest, HistoryResponse,
-    HistoryTurn, HistoryWarning, ProtocolError, ServerEvent, SessionCapabilities, SessionId,
-    ThreadId,
+    AgentItem, AgentKind, ClientCommand, HistoryListItem, HistoryReply, HistoryRequest,
+    HistoryResponse, HistoryTurn, HistoryWarning, MessageOrigin, ProtocolError, ServerEvent,
+    SessionCapabilities, SessionId, ThreadId,
 };
 
 /// 连接断开时推给事件消费者的错误码；每条错误只影响该连接上的一个会话。
@@ -773,8 +773,27 @@ impl Client {
             agent_kind,
         })?;
         match reply.response {
-            HistoryResponse::Read(response) => Ok((response.turns, reply.warnings)),
+            HistoryResponse::Read(mut response) => {
+                restore_external_input(&mut response.turns);
+                Ok((response.turns, reply.warnings))
+            }
             other => Err(format!("历史读取返回了意外的响应：{other:?}")),
+        }
+    }
+}
+
+/// 历史回放里 hc 代理投递的外部输入是送给 agent 的包装原文（不带 `origin`），只在这个
+/// 历史入口还原成来源 + 正文；实时流的本地输入保持原样。逐字粘贴进来的完整包装在历史里
+/// 与真正的投递无法区分，同样会被还原（见设计文档“评审修复”的格式说明）。
+fn restore_external_input(turns: &mut [HistoryTurn]) {
+    for item in turns.iter_mut().flat_map(|turn| turn.items.iter_mut()) {
+        if let AgentItem::UserMessage { text, origin, .. } = item
+            && origin.is_none()
+            && let Some((found, body)) = MessageOrigin::unwrap_external(text)
+        {
+            let body = body.to_string();
+            *origin = Some(found);
+            *text = body;
         }
     }
 }
@@ -786,6 +805,35 @@ fn decode_history(reply: serde_json::Value) -> Result<HistoryReply> {
 #[cfg(test)]
 mod tests {
     use super::{next_history_request_id, reply_result};
+
+    #[test]
+    fn history_entry_restores_wrapped_external_input() {
+        use agentdeck_protocol::{
+            AgentItem, AgentItemMeta, HistoryTurn, MessageOrigin, MessageOriginKind,
+        };
+        let origin = MessageOrigin {
+            kind: MessageOriginKind::Agent,
+            address: Some("t4".into()),
+            name: Some("ext".into()),
+        };
+        let user = |text: String| AgentItem::UserMessage {
+            text,
+            images: Vec::new(),
+            origin: None,
+            meta: AgentItemMeta::default(),
+        };
+        let mut turns = vec![HistoryTurn {
+            items: vec![
+                user(origin.wrap_external("abc", "hc", "note", "  do it")),
+                user("plain".into()),
+            ],
+        }];
+        super::restore_external_input(&mut turns);
+        assert!(matches!(&turns[0].items[0],
+            AgentItem::UserMessage { text, origin: Some(o), .. } if text == "  do it" && *o == origin));
+        assert!(matches!(&turns[0].items[1],
+            AgentItem::UserMessage { text, origin: None, .. } if text == "plain"));
+    }
 
     #[test]
     fn transport_retry_recovers_once_and_stops_after_two_attempts() {
