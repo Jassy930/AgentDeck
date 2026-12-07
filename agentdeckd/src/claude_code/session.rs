@@ -362,8 +362,10 @@ impl Owner {
                 self.pending.insert(route.request_id.clone(), route);
             }
             Some("control_cancel_request") => {
-                if let Some(request_id) = request_id {
-                    self.pending.remove(request_id);
+                // 只回报确实挂着的请求：代理会记住先到的撤销，直到对应请求事件到达。
+                if let Some(request_id) = request_id
+                    && self.pending.remove(request_id).is_some()
+                {
                     crate::runtime::hc_bridge::action_withdrawn(&self.session_id, request_id);
                 }
             }

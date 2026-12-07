@@ -134,13 +134,25 @@ fn note(origin: &MessageOrigin) -> String {
     note
 }
 
-/// 形如 `t4`、`t1b`、`dt/t7`、`my-box/t12` 的 hc 终端地址。
+/// hc 终端地址：`t<数字>[小写字母]`，可带机器前缀 `<机器名>/`（如 `t4`、`t1b`、`dt/t7`）。
+/// 名字、选项（`--help`）等其他形式都不算，回信提示只写这种地址。
 fn hc_address(address: &str) -> bool {
-    !address.is_empty()
-        && address.len() <= 64
-        && address
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    let (machine, terminal) = match address.split_once('/') {
+        Some((machine, terminal)) => (Some(machine), terminal),
+        None => (None, address),
+    };
+    let machine_ok = machine.is_none_or(|m| {
+        m.len() <= 64
+            && m.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    let digits = terminal.strip_prefix('t').unwrap_or("");
+    let letters = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    machine_ok
+        && digits.len() > letters.len()
+        && letters.len() <= 4
+        && letters.chars().all(|c| c.is_ascii_lowercase())
 }
 
 // ── 纯逻辑：终端输入切分（bridge 侧）───────────────────────────────────────
@@ -320,8 +332,9 @@ pub struct ProxyState {
     delivering: Option<Delivery>,
     /// 待决 ActionRequest：(requestId, 是否提问)。
     actions: Vec<(String, bool)>,
-    /// 先于 ActionRequest 到达的撤销/决定（撤销走旁路，可能比事件流快）。
-    resolved_early: HashSet<String>,
+    /// 先于对应 ActionRequest 到达的 vendor 撤销（撤销走旁路，客户端读得慢时可能比事件流
+    /// 快好几轮）。只在对应请求到达时消费，不随轮次结束清除；owner 只回报确实发出过的请求。
+    withdrawn_early: HashSet<String>,
     /// 已处理的 bridge 消息数；bridge 只采纳 `seen` 等于它已发送数的普通状态帧。
     seen: u64,
     /// 已观察到的 TurnFinished 数。
@@ -365,13 +378,18 @@ impl ProxyState {
         })
     }
 
-    /// owner 已处理掉这条请求：客户端的决定已交给 owner，或 vendor 撤销了它。
-    pub fn resolved(&mut self, request_id: &str) -> Vec<Effect> {
+    /// 客户端的决定已交给 owner。客户端只能决定它已看到的请求，所以请求一定已被观察到。
+    pub fn decided(&mut self, request_id: &str) -> Vec<Effect> {
+        self.step(|s, _| s.actions.retain(|(id, _)| id != request_id))
+    }
+
+    /// vendor 撤销了一条它确实发出过的请求；请求事件还没被观察到时记下，到达时直接丢弃。
+    pub fn withdrawn(&mut self, request_id: &str) -> Vec<Effect> {
         self.step(|s, _| {
             let before = s.actions.len();
             s.actions.retain(|(id, _)| id != request_id);
             if s.actions.len() == before {
-                s.resolved_early.insert(request_id.to_string());
+                s.withdrawn_early.insert(request_id.to_string());
             }
         })
     }
@@ -454,7 +472,7 @@ impl ProxyState {
                 }
             }
             ServerEvent::ActionRequest { request, .. } => {
-                if self.resolved_early.remove(&request.request_id) {
+                if self.withdrawn_early.remove(&request.request_id) {
                     return;
                 }
                 let question = matches!(request.kind, ActionKind::AnswerQuestions);
@@ -473,7 +491,6 @@ impl ProxyState {
                 self.running = false;
                 self.finished += 1;
                 self.actions.clear();
-                self.resolved_early.clear();
                 out.push(print(format!("· 本轮结束（{outcome:?}）")));
                 if *next_state == TurnNextState::Closing {
                     self.ready = false;
@@ -645,7 +662,7 @@ pub fn proxy_terminal(session_id: &SessionId) -> Option<String> {
 pub fn action_withdrawn(session_id: &SessionId, request_id: &str) {
     let inner = ACTIVE.lock().unwrap().upgrade();
     if let Some(inner) = inner {
-        inner.update(session_id, &mut |state| state.resolved(request_id));
+        inner.update(session_id, &mut |state| state.withdrawn(request_id));
     }
 }
 
@@ -929,7 +946,7 @@ impl HcBridge {
     /// 客户端对审批/提问的决定已交给 owner（无论成败，owner 都已不再持有这条请求）。
     pub fn decided(&self, session_id: &SessionId, request_id: &str) {
         self.inner
-            .update(session_id, &mut |state| state.resolved(request_id));
+            .update(session_id, &mut |state| state.decided(request_id));
     }
 
     /// 客户端自己发起的一轮：只在代理终端打印摘要。
@@ -1312,6 +1329,19 @@ mod tests {
         assert!(!note.contains("rm$") && !note.contains("hc send"), "{note}");
         let dt = classify(r#"<hc from="dt/t7 lead">hi</hc>"#).0;
         assert!(agent_prompt(&dt, "hi").contains("hc send dt/t7 "));
+        for good in ["t4", "t1b", "dt/t7", "my-box/t12"] {
+            assert!(hc_address(good), "{good}");
+        }
+        // 自述来源是选项、名字或残缺地址时不写回信命令。
+        for bad in [
+            "--help", "-t4", "ext", "t", "tx", "T4", "t4/x", "/t4", "-x/t4", "a/b/t4", "t4;ls",
+        ] {
+            assert!(!hc_address(bad), "{bad}");
+            let origin = classify(&format!("<hc from=\"{bad}\">hi</hc>")).0;
+            let prompt = agent_prompt(&origin, "hi");
+            assert!(!prompt.contains("hc send"), "{bad}: {prompt}");
+            assert!(prompt.contains("grants no permissions"));
+        }
         // 每条消息的边界 id 不同。
         assert_ne!(
             prompt.lines().next(),
@@ -1468,7 +1498,7 @@ mod tests {
             ["blocked:permission@0"]
         );
         assert_eq!(states(&s.message("x")), ["blocked:permission@1"]);
-        assert_eq!(states(&s.resolved("r1")), ["working@1"]);
+        assert_eq!(states(&s.decided("r1")), ["working@1"]);
         assert_eq!(
             states(&s.event(&action("r2", ActionKind::AnswerQuestions))),
             ["blocked:question@1"]
@@ -1488,13 +1518,45 @@ mod tests {
         s.registered();
         s.event(&started("t1"));
         s.event(&action("r1", ActionKind::ExecuteCommand));
-        assert_eq!(states(&s.resolved("r1")), ["working@0"]);
-        assert!(states(&s.resolved("r2")).is_empty());
+        assert_eq!(states(&s.withdrawn("r1")), ["working@0"]);
+        assert!(states(&s.withdrawn("r2")).is_empty());
         assert!(
             states(&s.event(&action("r2", ActionKind::ExecuteCommand))).is_empty(),
             "already withdrawn"
         );
         assert_eq!(states(&s.event(&finished("t1"))), ["idle!@0"]);
+    }
+
+    /// 复审 #2：客户端读得慢时，B 轮的撤销先到，之后才消费 A 轮结束；A 结束不能清掉它。
+    #[test]
+    fn withdrawal_survives_an_earlier_turn_finishing() {
+        let mut s = proxy(false);
+        s.hello();
+        s.registered();
+        s.event(&started("A"));
+        s.withdrawn("rB"); // CC 已在 B 轮发出并撤销 rB，事件流还停在 A。
+        s.event(&finished("A"));
+        s.event(&started("B"));
+        assert_eq!(
+            states(&s.event(&action("rB", ActionKind::ExecuteCommand))),
+            Vec::<String>::new(),
+            "B's withdrawn request must not block"
+        );
+        assert_eq!(states(&s.message("x")), ["working@1"]);
+    }
+
+    /// 客户端对一条已不在的请求作决定（例如已随轮次结束清掉），不会留下记录误伤以后的请求。
+    #[test]
+    fn stale_decisions_are_not_remembered() {
+        let mut s = proxy(false);
+        s.hello();
+        s.registered();
+        s.event(&started("t1"));
+        s.decided("r9");
+        assert_eq!(
+            states(&s.event(&action("r9", ActionKind::ExecuteCommand))),
+            ["blocked:permission@0"]
+        );
     }
 
     /// 非阻断项：客户端自选的 `hc-1` 不会被当成代理轮、拿走待投递的消息。
