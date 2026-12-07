@@ -210,13 +210,47 @@ struct Daemon {
     stdin: Option<ChildStdin>,
     events: mpsc::Receiver<Value>,
     seen: Vec<Value>,
+    data_dir: PathBuf,
 }
+
+/// 模拟主机上装好的 hc：被调用就记一笔。离线测试的发现不该走到它。
+const HOST_HC: &str =
+    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.log\"\nexit 1\n";
 
 impl Daemon {
     fn spawn(configure: impl FnOnce(&mut Command), data_dir: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentdeckd"));
-        // 发现规则也看登录 shell 的 PATH 与 HC_INSTALL_DIR：默认不让它们摸到用户真实的 hc。
-        command.env_remove("SHELL").env_remove("HC_INSTALL_DIR");
+        // 离线夹具不碰主机的 hc：发现规则的登录 shell、HC_INSTALL_DIR、系统目录都换成夹具可控的；
+        // 万一找到了某个 hc，它也只连得到专属的 HC_SESSION 与运行目录，连不到用户的 core。
+        let system = data_dir.join("system-bin");
+        let host = data_dir.join("host-bin");
+        let run = data_dir.join("run");
+        for dir in [&system, &host, &run] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(host.join("hc"), HOST_HC).unwrap();
+        std::fs::set_permissions(host.join("hc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        command
+            .env_remove("SHELL")
+            .env_remove("HC_INSTALL_DIR")
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env(
+                "HC_SESSION",
+                format!(
+                    "agentdeck-test-{}-{}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                ),
+            )
+            .env("XDG_RUNTIME_DIR", &run)
+            .env("AGENTDECK_HC_SYSTEM_DIRS", &system)
+            // 只给旧代码对照用：把旧版写死的系统目录映射到这里的模拟主机 hc（复审的做法）。
+            .env("AGENTDECK_TEST_HOST_BIN", &host);
         configure(&mut command);
         let mut child = command
             .arg("--data-dir")
@@ -242,7 +276,13 @@ impl Daemon {
             stdin,
             events,
             seen: Vec::new(),
+            data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    /// 模拟的主机 hc 被调用的记录。
+    fn host_calls(&self) -> String {
+        std::fs::read_to_string(self.data_dir.join("host-bin/calls.log")).unwrap_or_default()
     }
 
     fn send(&mut self, command: Value) {
@@ -259,7 +299,9 @@ impl Daemon {
             "initialTurn": null,
             "vendorOptions": {"agentKind": "claude_code", "permissionMode": "default"},
         }));
-        self.expect("SessionStarted", |e| e["type"] == "sessionStarted");
+        self.expect("SessionStarted", |e| {
+            e["type"] == "sessionStarted" && e["sessionId"] == id
+        });
     }
 
     /// 等到满足条件的事件（之前收到的也算），返回它。
@@ -561,13 +603,19 @@ fn without_hc_session_runs_unchanged() {
     daemon.start_cc_session("s1", &dir.join("work"));
     daemon.send(json!({
         "command": "turnStart", "sessionId": "s1", "turnId": "t1",
-        "prompt": "RUN echo \"id=$HC_TERMINAL_ID\"",
+        "prompt": "RUN echo \"id=$HC_TERMINAL_ID|${HC_SOCKET-none}|$XDG_RUNTIME_DIR|$HC_SESSION\"",
     }));
     let ran = daemon.expect("RUN output", |e| {
         e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
     });
-    // 没有代理时环境保持原样（继承来的值不被改写）。
-    assert_eq!(ran["item"]["text"], "ran: id=t-inherited");
+    // 没有代理时环境保持原样（继承来的值不被改写）；hc 相关的连接目标都是夹具专属的。
+    let text = ran["item"]["text"].as_str().unwrap();
+    let expected = format!(
+        "ran: id=t-inherited|none|{}|agentdeck-test-",
+        dir.join("agentdeck/run").display()
+    );
+    assert!(text.starts_with(&expected), "{text}");
+    assert_eq!(daemon.host_calls(), "", "host hc was probed");
     assert!(
         !std::env::temp_dir()
             .join(format!("agentdeck-hc-{pid}"))
@@ -1094,6 +1142,76 @@ fn fake_hc_core_discovery_and_minimum_version() {
     assert_eq!(daemon.close(), 0);
 }
 
+/// 复审三 #2：同一 daemon 的两个会话各自用当时握手过的 hc 入口回信——Herdr 配置从 A
+/// 改成 B 后开的会话用 B，之前的会话仍用 A；入口是按自身位置找配套程序的脚本。
+#[test]
+fn fake_hc_sessions_keep_their_own_hc_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hc, _) = FakeHc::new("ab", "hc", false);
+    let entry = |tag: &str| {
+        let dir = hc.dir.join(format!("entry-{tag}"));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib/core"), FAKE_HC).unwrap();
+        let script = dir.join("hc-entry");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho via-{tag} >> \"$FAKE_HC_DIR/calls.log\"\nexec \"$(dirname \"$0\")/lib/core\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        for file in [dir.join("lib/core"), script.clone()] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    };
+    let settings = hc.dir.join("config/herdr-app");
+    std::fs::create_dir_all(&settings).unwrap();
+    let configure = |core: &Path| {
+        std::fs::write(
+            settings.join("settings.json"),
+            json!({"core": core}).to_string(),
+        )
+        .unwrap();
+    };
+    let reply = |daemon: &mut Daemon, session: &str, turn: &str, text: &str| {
+        daemon.send(json!({
+            "command": "turnStart", "sessionId": session, "turnId": turn,
+            "prompt": format!("RUN hc send t9 {text} && echo sent"),
+        }));
+        let ran = daemon.expect("RUN output", |e| {
+            e["turnId"] == turn && e["item"]["kind"] == "assistantMessage"
+        });
+        assert_eq!(ran["item"]["text"], "ran: sent", "{}", hc.calls());
+    };
+    configure(&entry("a"));
+    let mut daemon = hc.daemon(&[]);
+    daemon.start_cc_session("s1", &hc.dir.join("work"));
+    reply(&mut daemon, "s1", "a1", "one");
+    assert!(
+        hc.calls().contains("via-a\nsend t9 one\nsend-from=t1\n"),
+        "{}",
+        hc.calls()
+    );
+    // 改选 B，等 daemon 的发现缓存（30 秒）过期后开第二个会话。
+    configure(&entry("b"));
+    std::thread::sleep(Duration::from_secs(31));
+    daemon.start_cc_session("s2", &hc.dir.join("work"));
+    assert!(hc.alive(2), "{}", hc.calls());
+    reply(&mut daemon, "s1", "a2", "two");
+    reply(&mut daemon, "s2", "b1", "three");
+    let calls = hc.calls();
+    assert!(
+        calls.contains("via-a\nsend t9 two\nsend-from=t1\n"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("via-b\nsend t9 three\nsend-from=t2\n"),
+        "{calls}"
+    );
+    assert_eq!(daemon.close(), 0);
+}
+
 /// 复审 #4：daemon 与机器页同一套发现规则。失效的配置项（没有执行权限）被跳过、改用 PATH 上的。
 #[test]
 fn fake_hc_discovery_skips_a_broken_configured_core() {
@@ -1123,7 +1241,14 @@ fn found_outside_path(tag: &str, via_shell: bool) {
     let (hc, exe) = FakeHc::new(tag, "herdr-core", false);
     let core = exe.parent().unwrap().to_string_lossy().into_owned();
     let shell = hc.dir.join("login-shell");
-    std::fs::write(&shell, format!("#!/bin/sh\necho '{core}:/usr/bin:/bin'\n")).unwrap();
+    // 像登录 shell 一样：rc 先输出点别的、设好 PATH，再执行 `-lc` 的命令。
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\necho 'welcome'\nPATH='{core}:/usr/bin:/bin'; export PATH\neval \"$2\"\n"
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
     let shell = shell.to_string_lossy().into_owned();
     let extra = if via_shell {
@@ -1148,31 +1273,108 @@ fn fake_hc_discovery_uses_login_shell_path() {
     found_outside_path("d3", true);
 }
 
-/// 登录 shell 留下占着 stdout 的后台进程时，发现按期限放弃，会话照常启动、照常干活。
+/// 登录 shell 打印完 PATH 后挂住，rc 还留下占着 stdout 的后台进程：已打印的 PATH 照样用上，
+/// 会话按期限启动；后台进程还活着时，daemon 不持有它的输出（没有遗留的读取线程和 fd）。
 #[test]
 fn fake_hc_hanging_login_shell_does_not_block_session_start() {
     use std::os::unix::fs::PermissionsExt;
-    let (hc, _) = FakeHc::new("d4", "herdr-core", false);
+    let (hc, exe) = FakeHc::new("d4", "herdr-core", false);
+    let core = exe.parent().unwrap().display().to_string();
     let shell = hc.dir.join("login-shell");
-    std::fs::write(&shell, "#!/bin/sh\nsleep 60 &\necho /usr/bin:/bin\n").unwrap();
+    let bg = hc.dir.join("bg.pid");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nPATH='{core}:/usr/bin:/bin'; export PATH\neval \"$2\"\nexec sleep 30\n",
+            bg.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
     let shell = shell.to_string_lossy().into_owned();
     let mut daemon = hc.daemon(&[("SHELL", shell.as_str())]);
     let started = Instant::now();
     daemon.start_cc_session("s1", &hc.dir.join("work"));
-    daemon.send(json!({
-        "command": "turnStart", "sessionId": "s1", "turnId": "t1", "prompt": "RUN echo alive",
-    }));
-    let ran = daemon.expect("RUN output", |e| {
-        e["turnId"] == "t1" && e["item"]["kind"] == "assistantMessage"
-    });
-    assert_eq!(ran["item"]["text"], "ran: alive");
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "{:?}",
         started.elapsed()
     );
+    assert!(hc.calls().contains("run "), "{}", hc.calls());
+    assert!(hc.alive(1));
+    let bg: u32 = std::fs::read_to_string(&bg)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-0", &bg.to_string()])
+            .status()
+            .unwrap()
+            .success(),
+        "background process must still be alive for the check"
+    );
+    if let Some(output) = open_files(bg).into_iter().find(|f| f.fd == "1") {
+        let held = open_files(daemon.child.id())
+            .into_iter()
+            .any(|f| match output.kind.as_str() {
+                "PIPE" => f.kind == "PIPE" && Some(&f.device) == output.peer.as_ref(),
+                _ => f.kind == output.kind && !f.inode.is_empty() && f.inode == output.inode,
+            });
+        assert!(!held, "daemon still holds the probe output {output:?}");
+    } else {
+        eprintln!("skip fd check: lsof unavailable");
+    }
+    let _ = Command::new("kill").arg(bg.to_string()).status();
     assert_eq!(daemon.close(), 0);
+}
+
+#[derive(Debug, Default)]
+struct OpenFile {
+    fd: String,
+    kind: String,
+    device: String,
+    inode: String,
+    peer: Option<String>,
+}
+
+/// `lsof -F` 列出一个进程打开的文件（类型、设备/管道地址、inode、管道对端）。
+fn open_files(pid: u32) -> Vec<OpenFile> {
+    let Ok(out) = Command::new("lsof")
+        .args(["-n", "-P", "-p", &pid.to_string(), "-F", "ftdin"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut files: Vec<OpenFile> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (tag, value) = line.split_at(1);
+        match tag {
+            "f" => files.push(OpenFile {
+                fd: value.into(),
+                ..Default::default()
+            }),
+            "t" => files
+                .last_mut()
+                .into_iter()
+                .for_each(|f| f.kind = value.into()),
+            "d" => files
+                .last_mut()
+                .into_iter()
+                .for_each(|f| f.device = value.into()),
+            "i" => files
+                .last_mut()
+                .into_iter()
+                .for_each(|f| f.inode = value.into()),
+            "n" => files
+                .last_mut()
+                .into_iter()
+                .for_each(|f| f.peer = value.strip_prefix("->").map(str::to_owned)),
+            _ => {}
+        }
+    }
+    files
 }
 
 /// 评审 #7 / #8 / #10 在真实 bridge 进程上：本测试充当 daemon。
