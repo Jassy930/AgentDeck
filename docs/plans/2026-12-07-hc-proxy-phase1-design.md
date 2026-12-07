@@ -190,3 +190,8 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 | 6 | 回信提示接受选项形式的地址 | 只认 `t<数字>[小写字母]`，可带 `<机器名>/` 前缀；其余省略回信命令 | 单测 `agent_prompt_marks_external_input_with_reply_hint`（`--help`、`-t4`、`ext`、`t4;ls` 等） | 是：`--help` 被当成地址 |
 
 顺手项：#2 的测试拆为 `fake_hc_second_connection_cannot_replace_bound_bridge`（替换防护，不依赖凭据文件；凭据文件可读时再加一次“已绑定时凭据正确也拒绝”）与 `fake_hc_ticket_stays_out_of_argv`（凭据不进 argv）；协议 README 把“旧客户端跳过新事件”限定为旧桌面（v10 CLI 以退出码 3 退出）。所有拉起 daemon 的 bridge 测试默认清掉 `SHELL` 与 `HC_INSTALL_DIR`，发现规则不会摸到用户真实的 hc。
+
+复审修复后复验（2026-12-07，macOS，hc 0.1.23）：
+
+- 真实 hc 互通 `session_joins_hc_network_and_exchanges_messages` 连同 `failed_session_start_leaves_no_proxy_terminal`：原样 4 次；用包装真实 hc 的脚本注入“bridge 启动延迟 0.4 秒”“`hc run` 返回延迟 1 秒”各 3 次，全过。验收第 4 步新增断言：CC 里的 `hc` 解析到 daemon 私有目录的链接，且子终端经它起在代理之下（包装日志里能看到经链接发出的 `run --name kid`）。事后用户正在用的 core 里没有 `agentdeck.session` 标签的终端，也没有残留的 `agentdeck-hc-<pid>` 目录。
+- 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（protocolVersion 11）、`cargo test -p agentdeck-desktop`（125）、desktop `--selfcheck`、`build_and_run.sh --verify`、`verify-agent-docs.sh`、`cargo fmt --check` 全过；daemon 对 Windows、Linux 目标 `cargo check --tests` 通过（桌面的交叉 check 在本机卡在 ring 的 C 交叉编译，属环境限制；共用的 `hc_locate.rs` 已随 daemon 编过两个目标）。clippy 在改动处没有新增告警。本轮没动 Swift / iOS，未跑 `swift test` 与 iOS 测试。
