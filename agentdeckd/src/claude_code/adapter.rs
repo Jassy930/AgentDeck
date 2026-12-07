@@ -92,9 +92,18 @@ impl ClaudeCodeAdapter {
         // ponytail: unofficial workaround; if Anthropic re-weights custom
         // labels, the fallback is a PTY TUI shim (see magpie claudetui).
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "agentdeck");
-        // 会话在 hc 网络里有代理终端时，CC 执行的 `hc send/run` 以代理身份进行。
-        if let Some(terminal) = crate::runtime::hc_bridge::proxy_terminal(&start.session_id) {
+        // 会话在 hc 网络里有代理终端时，CC 执行的 `hc send/run` 以代理身份进行，
+        // 且 `hc` 指向 daemon 选中并握手过的程序（PATH 最前）。
+        if let Some((terminal, bin)) = crate::runtime::hc_bridge::proxy_terminal(&start.session_id)
+        {
             cmd.env("HC_TERMINAL_ID", terminal).env_remove("HC_SCOPE");
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            if let Some(path) = bin.and_then(|bin| {
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+                    .ok()
+            }) {
+                cmd.env("PATH", path);
+            }
         }
         cmd.arg("--print")
             .arg("--output-format")

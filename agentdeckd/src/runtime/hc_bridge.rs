@@ -577,7 +577,7 @@ const GENERATION: u64 = 1;
 /// 可用的 hc：按机器页同一规则找到程序，且本机运行中的 core 握手为第 1 代、≥ 0.1.23。
 /// 没装返回 `None`；装了但不满足返回原因。
 async fn usable_core() -> Option<Result<PathBuf, String>> {
-    let exe = crate::terminals::hc_executable()?;
+    let exe = crate::terminals::hc_executable().await?;
     let hello = match tokio::time::timeout(HC_TIMEOUT, core_hello(&exe)).await {
         Ok(result) => result,
         Err(_) => Err("hc connect 握手超时".into()),
@@ -645,15 +645,16 @@ fn notes_disabled() -> bool {
         })
 }
 
-/// sessionId → 代理终端地址，供 CC adapter 注入 `HC_TERMINAL_ID`。
-/// ponytail: 进程级表，避免为一个环境变量改 Agent trait；需要按会话传更多运行参数时再改签名。
-static TERMINALS: LazyLock<Mutex<HashMap<SessionId, String>>> = LazyLock::new(Default::default);
+/// sessionId → 代理终端地址与放着选中 hc 的目录，供 CC adapter 注入 `HC_TERMINAL_ID` 并前置 PATH。
+/// ponytail: 进程级表，避免为几个环境变量改 Agent trait；需要按会话传更多运行参数时再改签名。
+static TERMINALS: LazyLock<Mutex<HashMap<SessionId, (String, Option<PathBuf>)>>> =
+    LazyLock::new(Default::default);
 
 /// 本进程的代理表，供 CC owner 回报 vendor 撤销（见 [`action_withdrawn`]）。
 static ACTIVE: LazyLock<Mutex<Weak<Inner>>> = LazyLock::new(|| Mutex::new(Weak::new()));
 
-/// 这个会话的代理终端地址（没有代理时为 `None`）。
-pub fn proxy_terminal(session_id: &SessionId) -> Option<String> {
+/// 这个会话的代理终端地址，以及以 `hc` 为名链接到选中程序的目录（没有代理时为 `None`）。
+pub fn proxy_terminal(session_id: &SessionId) -> Option<(String, Option<PathBuf>)> {
     TERMINALS.lock().unwrap().get(session_id).cloned()
 }
 
@@ -775,6 +776,7 @@ impl HcBridge {
         let Some(hc) = self.ready().await else {
             return false;
         };
+        let bin = Self::link_hc(&self.inner.dir, &hc);
         let session_id = &start.session_id;
         let ticket = uuid::Uuid::new_v4().simple().to_string();
         let (bound_tx, bound_rx) = oneshot::channel();
@@ -839,7 +841,7 @@ impl HcBridge {
                 TERMINALS
                     .lock()
                     .unwrap()
-                    .insert(session_id.clone(), address.clone());
+                    .insert(session_id.clone(), (address.clone(), bin));
                 if let Some(proxy) = proxies.get_mut(session_id) {
                     proxy.address = Some(address);
                 }
@@ -903,6 +905,31 @@ impl HcBridge {
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
         }
+    }
+
+    /// 选中的 hc 以 `hc` 为名链接进私有目录（前置到 CC 的 PATH）：会话里的回信和开子终端用的
+    /// 就是这次握手过的程序，只有 `herdr-core` 文件名的安装也能按 `hc` 调用。
+    /// 先建临时名再 rename，运行中的会话不会碰上链接缺失的瞬间。失败时返回 `None`，CC 退回自己的 PATH。
+    #[cfg(unix)]
+    fn link_hc(dir: &Path, hc: &Path) -> Option<PathBuf> {
+        let bin = dir.join("bin");
+        let tmp = bin.join(format!(".hc-{}", uuid::Uuid::new_v4().simple()));
+        let linked = std::fs::create_dir_all(&bin)
+            .and_then(|()| std::os::unix::fs::symlink(hc, &tmp))
+            .and_then(|()| std::fs::rename(&tmp, bin.join("hc")));
+        match linked {
+            Ok(()) => Some(bin),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                crate::diag::log("hc_bridge_link_failed", &error.to_string());
+                None
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn link_hc(_: &Path, _: &Path) -> Option<PathBuf> {
+        None
     }
 
     /// router 已登记会话：可以开始投递。
