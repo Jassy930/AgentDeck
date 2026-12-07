@@ -165,3 +165,9 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 | 历史误标粘贴信封 | 随 #4 解决：回放只认 AgentDeck 的包装 |
 | 容量边界 | 遗留：每会话排队正文与待写摘要仍无上限。设上限就要定义超限时告诉谁——hc 的 `send` 已返回 `started:true`，发送方收不到拒绝。留到有多方持续发信的真实场景再定（候选：队列满时代理报 blocked 让 hc 拒收） |
 | 离线门禁误连用户 hc | 新发现：发现规则会看 `~/.local/bin`，`scripts/verify-offline-tests.sh` 改为设 `AGENTDECK_HC_BRIDGE=0`；`without_hc_session_runs_unchanged` 改用临时 HOME / XDG（改前那一次运行在用户的 core 里起过一个 `--rm` 代理，随会话关闭删除，事后核对无残留） |
+
+### 修复后复验（2026-12-07，macOS，hc 0.1.23）
+
+- 真实 hc 消息互通验收 `session_joins_hc_network_and_exchanges_messages`（独立 `HC_SESSION` / XDG，fake CC）：原样连跑 5 次全过；另用包装真实 hc 的脚本只对代理终端的 `run` 注入延迟，“bridge 启动延迟 0.4 秒”（评审对照条件）与“`hc run` 返回延迟 1 秒”（握手先于返回）各跑 3 次，连同 `failed_session_start_leaves_no_proxy_terminal` 全过；用包装日志确认延迟确实生效。事后核对用户正在用的 core 中没有 `agentdeck.session` 标签的终端。
+- fake hc 回归测试首次在离线门禁的并行负载下出现一次丢消息：fake hc 预塞粘贴时 bridge 尚未打开 FIFO，没有打开者时 FIFO 数据被丢弃，属测试夹具竞态（已改为先占住 FIFO，并断言消息先到 bridge）；改后单独连跑 6 次、离线门禁重跑均通过。
+- 门禁：`scripts/verify-offline-tests.sh`、schema 快照一致、CLI selfcheck（protocolVersion 11）、`cargo test -p agentdeck-desktop`（123）、desktop `--selfcheck`、`build_and_run.sh --verify`、`swift test`、iOS 模拟器测试、`verify-agent-docs.sh`、`cargo fmt --check` 全过；clippy 在改动文件里没有新增告警（协议 crate 既有的 `large_enum_variant` 等不在本次范围）。
