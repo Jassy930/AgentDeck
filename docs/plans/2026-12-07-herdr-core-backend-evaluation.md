@@ -272,6 +272,8 @@ AgentDeck 里的 CC 会话不在 hc 终端内，没有 `HC_TERMINAL_ID`，但仍
 
 **第一阶段（最小可验证）：本机、CC、C′ 双向寻址**
 
+> 已实现（2026-12-07，分支 `claude/hc-proxy-p1`），设计、偏差与验收见 `2026-12-07-hc-proxy-phase1-design.md`。协议落在 v11（v10 已被只读 demo 占用）；3a 实测与预期不符：hc 0.1.23 的忙时 `send --wait` 在当前一轮结束时返回。
+
 - agentdeckd：
   - 会话启动时检测 hc，用 hc API / CLI 起代理终端，`argv = agentdeckd bridge --session <id>`，带标签 `agentdeck.session=<id>`。
   - 新增本地 IPC（Unix socket），供 bridge 回连。

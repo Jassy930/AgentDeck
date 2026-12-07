@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentdeck_protocol::{
     ActionDecision, ActionDecisionKind, ActionRequest, AgentItem, AgentItemMeta,
     ClaudeCodePermissionMode, ClaudeCodeVendorPanelEvent, ClientCommand, HistoryListItem,
-    HistoryTurn, ImageAttachment, InitialTurn, SUPPORTED_IMAGE_TYPES, ServerEvent,
+    HistoryTurn, ImageAttachment, InitialTurn, MessageOrigin, SUPPORTED_IMAGE_TYPES, ServerEvent,
     SessionCapabilities, SessionId, SessionStart, TurnId, TurnOutcome, VendorPanelPayload,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -70,6 +70,8 @@ pub enum Activity {
 
 pub struct LiveTurn {
     prompt: String,
+    /// 会话外投递进来的一轮（hc 代理）；本地输入为 `None`。
+    origin: Option<MessageOrigin>,
     /// 随本轮发出的图片原图，记录里直接显示；同一个 Arc 保证滚动时不重复解码。
     images: Vec<Arc<Image>>,
     /// 按 itemId upsert：流式快照和工具开始/完成共用同一个 id。
@@ -344,6 +346,7 @@ impl LiveSession {
         let (thumbnails, images): (Vec<_>, Vec<_>) = images.into_iter().unzip();
         self.turns.push(LiveTurn {
             prompt: prompt.clone(),
+            origin: None,
             images: thumbnails,
             items: Vec::new(),
             finished: false,
@@ -481,6 +484,27 @@ impl LiveSession {
             ServerEvent::SessionCapabilities { capabilities, .. } => {
                 self.capabilities = Some(capabilities);
             }
+            // daemon 从会话外投递的一轮：本地没有发起，按这条用户消息新开一轮。
+            ServerEvent::AgentItem {
+                turn_id,
+                item:
+                    AgentItem::UserMessage {
+                        text,
+                        origin: origin @ Some(_),
+                        ..
+                    },
+                ..
+            } => {
+                self.finish_turn();
+                self.running = Some(turn_id);
+                self.turns.push(LiveTurn {
+                    prompt: text,
+                    origin,
+                    images: Vec::new(),
+                    items: Vec::new(),
+                    finished: false,
+                });
+            }
             // Codex 会把本轮输入回显成 userMessage；首条用户消息已由 prompt 渲染。
             ServerEvent::AgentItem {
                 item: AgentItem::UserMessage { .. },
@@ -604,6 +628,7 @@ impl LiveSession {
                 let items = std::iter::once(AgentItem::UserMessage {
                     text: turn.prompt.clone(),
                     images: Vec::new(),
+                    origin: turn.origin.clone(),
                     meta: AgentItemMeta::default(),
                 })
                 .chain(turn.items.iter().map(|(_, item)| item.clone()))
@@ -1257,6 +1282,7 @@ mod tests {
             item: AgentItem::UserMessage {
                 text: "pong".into(),
                 images: Vec::new(),
+                origin: None,
                 meta: AgentItemMeta::default(),
             },
         };
@@ -1265,6 +1291,47 @@ mod tests {
         let items = &live.turns()[0].0.items;
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[1], AgentItem::AssistantMessage { .. }));
+    }
+
+    #[test]
+    fn delivered_user_message_opens_its_own_running_turn() {
+        use agentdeck_protocol::MessageOriginKind;
+        let mut live = session();
+        send(&mut live, "local");
+        live.apply(finished(TurnOutcome::Succeeded));
+        let origin = MessageOrigin {
+            kind: MessageOriginKind::Agent,
+            address: Some("t4".into()),
+            name: Some("ext".into()),
+        };
+        assert!(live.apply(ServerEvent::AgentItem {
+            session_id: SessionId("s".into()),
+            thread_id: ThreadId("thread".into()),
+            agent_kind: AgentKind::ClaudeCode,
+            turn_id: TurnId("hc-1".into()),
+            item_id: "hc-1-user".into(),
+            state: AgentItemState::Completed,
+            item: AgentItem::UserMessage {
+                text: "from hc".into(),
+                images: Vec::new(),
+                origin: Some(origin.clone()),
+                meta: AgentItemMeta::default(),
+            },
+        }));
+        assert_eq!(live.running, Some(TurnId("hc-1".into())));
+        live.apply(message("m", "reply"));
+        let turns = live.turns();
+        assert_eq!(turns.len(), 2);
+        assert!(matches!(
+            &turns[1].0.items[0],
+            AgentItem::UserMessage { text, origin: Some(o), .. } if text == "from hc" && *o == origin
+        ));
+        assert!(matches!(
+            &turns[1].0.items[1],
+            AgentItem::AssistantMessage { .. }
+        ));
+        // 本地那一轮不受影响。
+        assert_eq!(turns[0].0.items.len(), 1);
     }
 
     #[test]

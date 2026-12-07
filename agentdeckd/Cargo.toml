@@ -20,7 +20,7 @@ async-trait = "0.1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "process", "io-util", "time", "io-std", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "process", "io-util", "time", "io-std", "signal", "net"] }
 uuid = { version = "1", features = ["v4"] }
 # Used by claude_code adapter preflight (spec § 5.8 cc-not-installed
 # check). Kept as a runtime dep — also re-exported for tests via the

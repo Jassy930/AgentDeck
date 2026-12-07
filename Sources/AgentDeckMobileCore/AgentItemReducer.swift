@@ -50,7 +50,7 @@ public enum AgentItemReducer {
 
     private static func populate(_ ui: inout UIItem, from item: AgentItem) {
         switch item {
-        case .userMessage(let text, _),
+        case .userMessage(let text, _, _),
              .assistantMessage(let text, _),
              .reasoning(let text, _):
             ui.text = text

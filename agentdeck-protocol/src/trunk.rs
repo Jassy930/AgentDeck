@@ -151,6 +151,47 @@ pub struct AgentItemMeta {
     pub vendor_extensions: BTreeMap<String, serde_json::Value>,
 }
 
+/// 外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MessageOrigin {
+    pub kind: MessageOriginKind,
+    /// 发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// 发送方名字（有则带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl MessageOrigin {
+    /// 界面与代理终端摘要共用的短标记，如“来自 t4 ext”。
+    pub fn label(&self) -> String {
+        match self.kind {
+            MessageOriginKind::Agent => {
+                let from: Vec<&str> = [self.address.as_deref(), self.name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                format!("来自 {}", from.join(" "))
+            }
+            MessageOriginKind::Notice => "hc 通知".into(),
+            MessageOriginKind::External => "外部输入".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageOriginKind {
+    /// 另一个 agent 署名发来的消息。
+    Agent,
+    /// 终端宿主自己的通知（子终端退出、等待确认等）。
+    Notice,
+    /// 未署名的输入：人或未设身份的进程。
+    External,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AgentItem {
@@ -159,6 +200,9 @@ pub enum AgentItem {
         /// 用户随消息发送的图片（历史回放时由 vendor 记录内联带出）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        /// 不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<MessageOrigin>,
         #[serde(default)]
         meta: AgentItemMeta,
     },

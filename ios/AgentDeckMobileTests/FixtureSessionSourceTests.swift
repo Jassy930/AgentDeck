@@ -76,7 +76,7 @@ final class FixtureSessionSourceTests: XCTestCase {
         let after = await collect(source.events(sessionID: "sess-cc-01"), until: isPromptTurnComplete)
         let texts: [String] = after.compactMap { element in
             if case .agentItem(_, _, _, _, _, _, let item) = element.event,
-               case .userMessage(let text, _) = item { return text }
+               case .userMessage(let text, _, _) = item { return text }
             return nil
         }
         XCTAssertTrue(texts.contains("继续，补第三个边界"))

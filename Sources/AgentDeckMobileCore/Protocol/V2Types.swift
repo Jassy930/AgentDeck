@@ -338,9 +338,23 @@ public struct AgentItemMeta: Codable, Sendable {
     }
 }
 
+/// 外部投递的用户轮的来源（v11）；只是终端宿主声称的来源，不是认证。
+public struct MessageOrigin: Codable, Sendable, Equatable {
+    /// `agent` / `notice` / `external`
+    public var kind: String
+    public var address: String?
+    public var name: String?
+
+    public init(kind: String, address: String? = nil, name: String? = nil) {
+        self.kind = kind
+        self.address = address
+        self.name = name
+    }
+}
+
 /// `#[serde(tag = "kind", rename_all = "camelCase")]` AgentItem with custom Codable.
 public enum AgentItem: Sendable {
-    case userMessage(text: String, meta: AgentItemMeta)
+    case userMessage(text: String, origin: MessageOrigin? = nil, meta: AgentItemMeta)
     case assistantMessage(text: String, meta: AgentItemMeta)
     case reasoning(text: String, meta: AgentItemMeta)
     case shell(command: String, status: ShellStatus, exitCode: Int?, durationMs: UInt64?, meta: AgentItemMeta)
@@ -369,7 +383,7 @@ extension AgentItem: Codable {
     private enum CodingKeys: String, CodingKey {
         case kind, text, command, status, exitCode, durationMs
         case files, steps, savedPath, originalPath
-        case name, args, result, rawKind, rawPayload, meta
+        case name, args, result, rawKind, rawPayload, meta, origin
     }
 
     public init(from decoder: Decoder) throws {
@@ -379,7 +393,8 @@ extension AgentItem: Codable {
         switch kind {
         case "userMessage":
             let text = try c.decode(String.self, forKey: .text)
-            self = .userMessage(text: text, meta: meta)
+            let origin = try c.decodeIfPresent(MessageOrigin.self, forKey: .origin)
+            self = .userMessage(text: text, origin: origin, meta: meta)
         case "assistantMessage":
             let text = try c.decode(String.self, forKey: .text)
             self = .assistantMessage(text: text, meta: meta)
@@ -422,8 +437,11 @@ extension AgentItem: Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(kindLabel, forKey: .kind)
         switch self {
-        case .userMessage(let text, let meta),
-             .assistantMessage(let text, let meta),
+        case .userMessage(let text, let origin, let meta):
+            try c.encode(text, forKey: .text)
+            try c.encodeIfPresent(origin, forKey: .origin)
+            try c.encode(meta, forKey: .meta)
+        case .assistantMessage(let text, let meta),
              .reasoning(let text, let meta):
             try c.encode(text, forKey: .text)
             try c.encode(meta, forKey: .meta)

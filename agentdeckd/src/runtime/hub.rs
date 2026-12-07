@@ -26,6 +26,7 @@
 
 use crate::agent::{AgentEventSender, AgentSessionHandle};
 use crate::diag::{self, DiagnosticEvent};
+use crate::runtime::hc_bridge::HcBridge;
 use crate::runtime::router::AgentRouter;
 use agentdeck_protocol::{
     ClientCommand, HistoryReply, PROTOCOL_VERSION, ProtocolError, ServerEvent, SessionId,
@@ -111,6 +112,8 @@ pub struct RuntimeHub {
     sessions: Arc<Mutex<HashMap<SessionId, AgentSessionHandle>>>,
     setup_cancel: watch::Sender<bool>,
     setup_tasks: Mutex<JoinSet<()>>,
+    /// 会话接入 hc 网络（见 `hc_bridge`）；默认不接，由 `main` 显式注入。
+    hc_bridge: Option<HcBridge>,
 }
 
 impl RuntimeHub {
@@ -120,7 +123,13 @@ impl RuntimeHub {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             setup_cancel: watch::channel(false).0,
             setup_tasks: Mutex::new(JoinSet::new()),
+            hc_bridge: None,
         }
+    }
+
+    pub fn with_hc_bridge(mut self, bridge: Option<HcBridge>) -> Self {
+        self.hc_bridge = bridge;
+        self
     }
 
     /// Run the daemon main loop until stdin closes or an unrecoverable
@@ -139,6 +148,10 @@ impl RuntimeHub {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (events_tx, events_rx) = mpsc::channel::<ServerEvent>(EVENTS_CHANNEL_CAPACITY);
+        let events_rx = match &self.hc_bridge {
+            Some(bridge) => tap_events(bridge.clone(), events_rx),
+            None => events_rx,
+        };
         let (admin_tx, admin_rx) = mpsc::channel::<String>(ADMIN_REPLY_CAPACITY);
         let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel::<ClientCommand>();
         let (poison_tx, mut poison_rx) = watch::channel(false);
@@ -163,6 +176,7 @@ impl RuntimeHub {
             Arc::clone(&sessions_changed),
             Arc::clone(&retiring_sessions),
             Arc::clone(&session_admission),
+            self.hc_bridge.clone(),
         ));
 
         let mut reader = BufReader::new(stdin).lines();
@@ -331,6 +345,9 @@ impl RuntimeHub {
                 if is_session_retiring(retiring_sessions, &session_id).await {
                     return;
                 }
+                if let Some(bridge) = &self.hc_bridge {
+                    bridge.decided(&session_id, &decision.request_id);
+                }
                 if let Err(error) = self.router.submit_decision(&session_id, decision).await {
                     send_lifecycle_error(events_tx, retiring_sessions, session_id, error).await;
                 }
@@ -411,6 +428,15 @@ impl RuntimeHub {
                 let _ = lifecycle_tx.send(ClientCommand::SessionStart(start));
             }
             command @ ClientCommand::TurnStart { .. } => {
+                if let (
+                    Some(bridge),
+                    ClientCommand::TurnStart {
+                        session_id, prompt, ..
+                    },
+                ) = (&self.hc_bridge, &command)
+                {
+                    bridge.prompt(session_id, prompt);
+                }
                 let _ = lifecycle_tx.send(command);
             }
             ClientCommand::TurnCancel {
@@ -516,6 +542,7 @@ async fn lifecycle_worker(
     sessions_changed: Arc<Notify>,
     retiring_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_admission: Arc<Mutex<()>>,
+    hc_bridge: Option<HcBridge>,
 ) {
     let mut closing = HashSet::new();
 
@@ -543,6 +570,9 @@ async fn lifecycle_worker(
                 {
                     continue;
                 }
+                if let Some(bridge) = &hc_bridge {
+                    bridge.attach(&start).await;
+                }
                 match router.start_session(start, events_tx.clone()).await {
                     Ok(handle) => {
                         supervise_session(
@@ -559,6 +589,9 @@ async fn lifecycle_worker(
                         .await;
                     }
                     Err(error) => {
+                        if let Some(bridge) = &hc_bridge {
+                            bridge.detach(&session_id);
+                        }
                         send_lifecycle_error(
                             &events_tx,
                             &retiring_sessions,
@@ -821,6 +854,27 @@ async fn supervise_session(
             }
         }
     });
+}
+
+/// 在 writer 之前过一遍会话事件：hc 代理据此更新状态，并在投递轮的
+/// `TurnStarted` 之后补发带来源的用户消息。所有生产者关闭后 tap 结束，writer 随之收尾。
+fn tap_events(
+    bridge: HcBridge,
+    mut events_rx: mpsc::Receiver<ServerEvent>,
+) -> mpsc::Receiver<ServerEvent> {
+    let (tx, rx) = mpsc::channel(EVENTS_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            let follow = bridge.observe(&event);
+            if tx.send(event).await.is_err() {
+                break;
+            }
+            for event in follow {
+                let _ = tx.send(event).await;
+            }
+        }
+    });
+    rx
 }
 
 /// Single-owner stdout writer. Drains the per-session events stream and
@@ -1686,6 +1740,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::clone(&retiring_sessions),
             Arc::new(Mutex::new(())),
+            None,
         )
         .await;
         assert_eq!(stub.start_calls.load(Ordering::SeqCst), 1);

@@ -12,7 +12,12 @@
 重生成快照；仅清除不属于本地 IPC 的聚合根不改变版本。`cargo test` 的 drift 测试
 会在类型与快照脱节时失败。
 
-当前为 v10。新增只读的 `ClientCommand::TerminalList` 与 `ClientCommand::TerminalRead { terminal }`：
+当前为 v11。`AgentItem::UserMessage` 增加可缺省的 `origin: MessageOrigin`（`kind` 为 `agent` / `notice` / `external`，
+可带 `address` / `name`）：标记不是本客户端输入、而是从会话外投递进来的用户轮（hc 代理，见
+`docs/plans/2026-12-07-hc-proxy-phase1-design.md`）。缺省即本地输入且不写出，v10 形状不变；旧客户端的
+`AgentItem` 拒绝未知字段，遇到带 `origin` 的事件行会跳过，所以交互仍要求协议一致。Swift mirror 同步。
+
+v10 新增只读的 `ClientCommand::TerminalList` 与 `ClientCommand::TerminalRead { terminal }`：
 admin 回复分别为 `{"reply":"terminalList","terminals":[TerminalInfo…]}`（终端宿主出错时另带 `error`、列表为空）
 和 `{"reply":"terminalRead","terminal":"t5","text":"…"}`（失败带 `error`，回显 `terminal` 供并发配对）。
 `TerminalInfo` 纳入生成快照，字段全部中立；`app` / `state` / `kind` 是程序自报的原词。旧 daemon 收到这两条命令

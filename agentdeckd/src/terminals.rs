@@ -136,6 +136,10 @@ pub fn parse_terminals(
             let app = text(&status["app"])?;
             let address = text(&terminal["address"])?;
             let labels = &terminal["labels"];
+            // AgentDeck 会话自己的 hc 代理终端：会话已在侧栏里，不重复列出。
+            if !labels[crate::runtime::hc_bridge::SESSION_LABEL].is_null() {
+                return None;
+            }
             let foreground = &terminal["foreground"];
             let agent_kind = match app.as_str() {
                 "claude-code" => Some(AgentKind::ClaudeCode),
@@ -236,6 +240,13 @@ mod tests {
             ),
             terminal("t7", json!({"app": "antigravity", "state": "done"}), json!({}), 7),
             terminal("dt/t8", json!({"app": "claude-code", "state": "working"}), json!({}), 3),
+            // AgentDeck 会话自己的 hc 代理终端不列出。
+            terminal(
+                "t9",
+                json!({"app": "agentdeck", "state": "idle"}),
+                json!({"agentdeck.session": "s1"}),
+                9,
+            ),
         ]});
         let terminals = parse_terminals(&result, |pid| (pid == 3).then(|| "live".to_string()));
         let summary: Vec<_> = terminals

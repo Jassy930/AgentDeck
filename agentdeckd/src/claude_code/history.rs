@@ -448,6 +448,7 @@ fn user_item(raw: &str, injected: bool) -> Option<AgentItem> {
     let typed = |text: String| AgentItem::UserMessage {
         text,
         images: Vec::new(),
+        origin: None,
         meta: AgentItemMeta::default(),
     };
     // Skill invocations lead with `<command-message>`; prose that merely
@@ -478,6 +479,15 @@ fn user_item(raw: &str, injected: bool) -> Option<AgentItem> {
         let kind = if err.is_empty() { "output" } else { "error" };
         return context_item(kind, &[out, err].concat().join("\n"));
     }
+    // hc 代理投递的消息原样交给了 CC（含信封），回放时还原来源标记。
+    if let Some((origin, body)) = crate::runtime::hc_bridge::parse_envelope(text) {
+        return Some(AgentItem::UserMessage {
+            text: body.into(),
+            images: Vec::new(),
+            origin: Some(origin),
+            meta: AgentItemMeta::default(),
+        });
+    }
     Some(typed(raw.to_string()))
 }
 
@@ -492,6 +502,7 @@ fn context_item(kind: &str, text: &str) -> Option<AgentItem> {
     Some(AgentItem::UserMessage {
         text: text.into(),
         images: Vec::new(),
+        origin: None,
         meta,
     })
 }
@@ -538,6 +549,7 @@ fn attach_images(
         AgentItem::UserMessage {
             text: String::new(),
             images,
+            origin: None,
             meta: AgentItemMeta::default(),
         },
         current,
@@ -1658,6 +1670,28 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn hc_delivered_messages_replay_with_origin() {
+        use agentdeck_protocol::MessageOriginKind;
+        let origin = |raw: &str| match user_item(raw, false) {
+            Some(AgentItem::UserMessage { text, origin, .. }) => (text, origin.map(|o| o.kind)),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            origin(r#"<hc from="t4 ext">do it</hc>"#),
+            ("do it".into(), Some(MessageOriginKind::Agent))
+        );
+        assert_eq!(
+            origin("<hc>t8 kid exited (exit 3)</hc>"),
+            (
+                "t8 kid exited (exit 3)".into(),
+                Some(MessageOriginKind::Notice)
+            )
+        );
+        // 裸文本回放时分不出是否经代理投递，按本地输入显示。
+        assert_eq!(origin("plain"), ("plain".into(), None));
     }
 
     #[test]
