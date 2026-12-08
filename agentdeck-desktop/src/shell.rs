@@ -2018,7 +2018,7 @@ impl Shell {
         }
     }
 
-    /// 启动时查一次，之后每 6 小时查一次；失败静默，离线很正常。
+    /// 启动时查一次，之后每 10 分钟查一次；失败静默，离线很正常。
     fn check_updates(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -2042,7 +2042,7 @@ impl Shell {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .timer(Duration::from_secs(10 * 60))
                     .await;
             }
         })

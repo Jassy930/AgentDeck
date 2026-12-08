@@ -201,7 +201,7 @@ Windows 用户目录优先取非空 `USERPROFILE`，缺失时回退 `HOME`；`LO
 `AgentDeck.app/Contents/Resources/`，Linux / Windows 为 `AgentDeck/` 目录）；本地
 `build_and_run.sh` 构建和单独拷走的二进制不检查更新。
 
-- 检测：启动时及之后每 6 小时请求一次 `releases/latest`，只读 302 跳转里的 tag，不调用
+- 检测：启动时及之后每 10 分钟请求一次 `releases/latest`，只读 302 跳转里的 tag，不调用
   GitHub API；失败静默。有新版本时侧栏「机器」入口上方出现「更新到 vX」。
 - 安装：点击后下载本平台桌面归档和 `SHA256SUMS`，校验通过才在安装根旁的
   `.agentdeck-update-<pid>/` 里解压，再替换安装根：macOS / Linux 整目录改名交换，
