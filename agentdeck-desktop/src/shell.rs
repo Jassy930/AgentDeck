@@ -733,7 +733,16 @@ fn sidebar_rows(
     rows
 }
 
-fn scroll_sidebar_to(rows: &[SidebarRow], scroll: &UniformListScrollHandle, row: usize) {
+fn scroll_sidebar_to(
+    rows: &[SidebarRow],
+    scroll: &UniformListScrollHandle,
+    row: usize,
+    step: isize,
+) {
+    if step > 0 {
+        scroll.scroll_to_item(row, ScrollStrategy::Bottom);
+        return;
+    }
     let offset = usize::from(row > 0 && matches!(rows[row - 1], SidebarRow::Header(_)));
     scroll.scroll_to_item_with_offset(row, ScrollStrategy::Top, offset);
 }
@@ -1021,12 +1030,16 @@ impl Shell {
                 *draft = false;
                 self.sidebar_cursor = Some(session.key());
             }
-            self.sessions.insert(0, session);
-            if let Some(agent) = self
-                .machine_mut(machine_id)
-                .and_then(|machine| machine.agents.iter_mut().find(|agent| agent.kind == kind))
-            {
-                agent.loaded += 1;
+            // 刷新可能先于 SessionStarted 返回，列表里已有真实 threadId。
+            let key = session.key();
+            if !self.sessions.iter().any(|listed| listed.is(&key)) {
+                self.sessions.insert(0, session);
+                if let Some(agent) = self
+                    .machine_mut(machine_id)
+                    .and_then(|machine| machine.agents.iter_mut().find(|agent| agent.kind == kind))
+                {
+                    agent.loaded += 1;
+                }
             }
             self.rebuild_rows(cx);
             cx.notify();
@@ -2381,7 +2394,7 @@ impl Shell {
             .map(|index| (rows[index], items[index].key()));
         if let Some((row, key)) = target {
             self.sidebar_cursor = Some(key);
-            scroll_sidebar_to(&self.rows, &self.sidebar_scroll, row);
+            scroll_sidebar_to(&self.rows, &self.sidebar_scroll, row, step);
             cx.notify();
         }
     }
@@ -2391,9 +2404,19 @@ impl Shell {
             return;
         };
         if let SidebarRow::Session { index, .. } = self.rows[row] {
-            scroll_sidebar_to(&self.rows, &self.sidebar_scroll, row);
             self.open_session(self.sessions[index].clone(), cx);
         }
+    }
+
+    pub(crate) fn click_sidebar_session(
+        &mut self,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_session(session, cx);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     pub fn open_session(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -4171,6 +4194,139 @@ mod tests {
         }
     }
 
+    fn with_sidebar(
+        cx: &mut gpui::TestAppContext,
+        check: impl FnOnce(&mut super::Shell, &mut gpui::Window, &mut gpui::Context<super::Shell>),
+    ) {
+        use gpui::AppContext;
+        cx.update(gpui_component::init);
+        cx.add_empty_window().update(|window, cx| {
+            let shell = cx.new(|cx| super::Shell::new(window, false, false, cx));
+            shell.update(cx, |shell, cx| {
+                let mut machine = Machine::new(1, None);
+                machine
+                    .agents
+                    .push(AgentHistory::new(AgentKind::ClaudeCode));
+                shell.machines.push(machine);
+                shell.sessions = ["first", "second", "third"]
+                    .map(|id| {
+                        let mut entry = item(Some(id));
+                        entry.thread_id = ThreadId(id.into());
+                        local(entry)
+                    })
+                    .into();
+                shell.rebuild_rows(cx);
+                // 历史读取留在队列中，所有交互断言都在离线模型上完成。
+                shell.reads.active = true;
+                check(shell, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_navigation_reveals_the_row_at_the_edge_in_the_direction_of_travel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        with_sidebar(cx, |shell, _, cx| {
+            shell.navigate_sidebar(1, cx);
+            let target = shell
+                .sidebar_scroll
+                .0
+                .borrow_mut()
+                .deferred_scroll_to_item
+                .take()
+                .unwrap();
+            assert_eq!(
+                (target.item_index, target.strategy, target.offset),
+                (2, ScrollStrategy::Bottom, 0)
+            );
+            shell.navigate_sidebar(-1, cx);
+            let target = shell
+                .sidebar_scroll
+                .0
+                .borrow_mut()
+                .deferred_scroll_to_item
+                .take()
+                .unwrap();
+            assert_eq!(
+                (target.item_index, target.strategy, target.offset),
+                (1, ScrollStrategy::Top, 1)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_return_opens_the_cursor_without_scrolling_or_leaving_the_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        with_sidebar(cx, |shell, window, cx| {
+            shell.sidebar_focus.focus(window);
+            shell.open_sidebar_cursor(cx);
+            assert_eq!(shell.stage.key(), Some(shell.sessions[0].key()));
+            assert!(
+                shell
+                    .sidebar_scroll
+                    .0
+                    .borrow()
+                    .deferred_scroll_to_item
+                    .is_none()
+            );
+            assert!(shell.sidebar_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_click_selects_the_session_and_focuses_the_composer(cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable;
+        with_sidebar(cx, |shell, window, cx| {
+            let session = shell.sessions[1].clone();
+            let key = session.key();
+            shell.sidebar_focus.focus(window);
+            shell.click_sidebar_session(session, window, cx);
+            assert!(
+                shell
+                    .stage
+                    .finish_read(shell.next_read_id, Ok((vec![], vec![])))
+            );
+            assert_eq!(shell.stage.key(), Some(key.clone()));
+            assert_eq!(shell.sidebar_cursor.as_ref(), Some(&key));
+            assert!(shell.composer.read(cx).focus_handle(cx).is_focused(window));
+            assert!(!shell.sidebar_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_adopting_an_already_listed_thread_keeps_one_selected_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use agentdeck_protocol::{ServerEvent, SessionId};
+        with_sidebar(cx, |shell, _, cx| {
+            let listed = shell.sessions[0].clone();
+            let mut draft = listed.clone();
+            draft.item.thread_id = ThreadId("draft".into());
+            let mut live = crate::live::LiveSession::new(draft.key());
+            let session_id = SessionId("starting".into());
+            live.draft = Some(draft.item.clone());
+            live.session_id = Some(session_id.clone());
+            shell.live.push(live);
+            shell.open_session(draft, cx);
+            shell.machines[0].agents[0].loaded = shell.sessions.len();
+            shell.on_event(
+                1,
+                ServerEvent::SessionStarted {
+                    session_id,
+                    agent_kind: listed.item.agent_kind,
+                    thread_id: Some(listed.item.thread_id.clone()),
+                },
+                cx,
+            );
+            let selected = shell.stage.key().unwrap();
+            assert_eq!(selected, listed.key());
+            assert_eq!(shell.sessions.iter().filter(|s| s.is(&selected)).count(), 1);
+            assert_eq!(shell.machines[0].agents[0].loaded, 3);
+        });
+    }
+
     #[test]
     fn navigation_keeps_the_selected_thread() {
         let mut stage = Stage::Empty;
@@ -4318,7 +4474,7 @@ mod tests {
         ];
         let scroll = UniformListScrollHandle::default();
         for (row, offset) in [(1, 1), (2, 0)] {
-            scroll_sidebar_to(&rows, &scroll, row);
+            scroll_sidebar_to(&rows, &scroll, row, -1);
             let target = scroll.0.borrow().deferred_scroll_to_item.unwrap();
             assert_eq!(target.item_index, row);
             assert_eq!(target.strategy, ScrollStrategy::Top);

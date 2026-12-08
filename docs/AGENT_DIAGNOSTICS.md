@@ -131,7 +131,8 @@ agentdeck history list --agent claude-code --limit 20
 
 排查“全部历史为空”时不要加 `--cwd-filter`，否则结果会被缩小到指定项目。Codex
 列表调用官方 `thread/list(modelProviders=[])`，避免按当前 provider 过滤掉其他来源的
-历史。正文先调用 `thread/read(includeTurns=false)` 核对会话，再用
+历史。同一 `threadId` 在本页或后续页重复时保留最近更新的记录，按不同会话数补齐请求条数或读到末页。
+正文先调用 `thread/read(includeTurns=false)` 核对会话，再用
 `thread/turns/list(itemsView=full, sortDirection=asc)` 跟随游标读取全部轮次；不扫描
 当前 AgentDeck 会话或猜测本地记录格式。任意页面失败会使整次读取失败，不返回残缺正文。
 当前固定版本的分页接口属于稳定 API，不需要 `experimentalApi`。

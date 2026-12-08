@@ -485,7 +485,7 @@ fn read_replies(
                 );
             }
         };
-        // 非 JSON 行与无人等待的回复直接跳过；不是回复的行按会话事件交给订阅方。
+        // daemon 服务的 stdout 只承载 JSONL。远端启动脚本可能夹带文本，跳过它以便继续接收回复。
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -1140,6 +1140,9 @@ mod tests {
         println!(); // libtest 的前缀不是 IPC；真实 fixture 回复从新行开始。
         for line in std::io::stdin().lock().lines() {
             let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if mode == "noisy" {
+                println!("remote shell startup message");
+            }
             let reply = match request["command"].as_str().unwrap() {
                 "protocolVersion" => {
                     serde_json::json!({"reply":"protocolVersion", "protocolVersion":agentdeck_protocol::PROTOCOL_VERSION})
@@ -1160,9 +1163,21 @@ mod tests {
             };
             println!("{reply}");
             std::io::stdout().flush().unwrap();
-            assert!(mode == "session" || mode == "requests");
+            assert!(matches!(mode.as_str(), "session" | "requests" | "noisy"));
         }
         std::process::exit(0);
+    }
+
+    #[test]
+    fn non_json_text_does_not_consume_a_pending_history_reply() {
+        let connection =
+            super::Connection::spawn(native_fixture("noisy"), async_channel::unbounded().0)
+                .unwrap();
+        let reply = connection
+            .request(&list_request(), "history")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["reply"], "history");
     }
 
     #[test]

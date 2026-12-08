@@ -13,6 +13,8 @@ use agentdeck_protocol::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -211,7 +213,8 @@ async fn list_history_inner(
     let target = effective_history_list_limit(limit);
     client.initialize().await?;
 
-    let mut items = Vec::with_capacity(target);
+    let mut items: Vec<HistoryListItem> = Vec::with_capacity(target);
+    let mut positions: HashMap<ThreadId, usize> = HashMap::with_capacity(target);
     let mut cursor: Option<String> = None;
     loop {
         let remaining = target - items.len();
@@ -221,10 +224,18 @@ async fn list_history_inner(
                 thread_list_params(cwd_filter.as_deref(), remaining, cursor.as_deref()),
             )
             .await?;
-        let (mut page_items, next_cursor) = decode_thread_list_page(result)?;
+        let (page_items, next_cursor) = decode_thread_list_page(result)?;
         let page_was_empty = page_items.is_empty();
-        page_items.truncate(remaining);
-        items.append(&mut page_items);
+        for item in page_items {
+            if let Some(&index) = positions.get(&item.thread_id) {
+                if item.last_active_ms > items[index].last_active_ms {
+                    items[index] = item;
+                }
+            } else {
+                positions.insert(item.thread_id.clone(), items.len());
+                items.push(item);
+            }
+        }
 
         if items.len() >= target || page_was_empty || next_cursor.is_none() {
             break;
@@ -238,6 +249,8 @@ async fn list_history_inner(
         }
         cursor = next_cursor;
     }
+    items.sort_by_key(|item| Reverse(item.last_active_ms));
+    items.truncate(target);
     Ok(items)
 }
 
@@ -625,10 +638,93 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_history_fixture(executable: &Path, log: &Path, replies: &[Value]) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut script = format!(
+            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\n",
+            "codex-cli 99.0.0"
+        );
+        for (index, reply) in replies.iter().enumerate() {
+            script.push_str(&format!(
+                "IFS= read -r frame || exit 10\nprintf '%s\\n' \"$frame\" >> '{}'\nprintf '%s\\n' '{}'\n",
+                log.display(), reply
+            ));
+            if index == 0 {
+                script.push_str(&format!(
+                    "IFS= read -r frame || exit 11\nprintf '%s\\n' \"$frame\" >> '{}'\n",
+                    log.display()
+                ));
+            }
+        }
+        script.push_str("while IFS= read -r frame; do :; done\n");
+        std::fs::write(executable, script).unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn history_list_backfills_unique_threads_and_keeps_latest_metadata() {
+        use crate::codex::app_server::CodexBinary;
+
+        let root =
+            std::env::temp_dir().join(format!("agentdeck-history-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let executable = root.join("codex");
+        let log = root.join("requests.jsonl");
+        let entry = |id, title, time| thread_fixture(id, Some(title), "", time);
+        let replies = [
+            json!({"id": 1, "result": {}}),
+            json!({"id": 2, "result": {"data": [
+                entry("a", "old", 10), entry("a", "same-page update", 20), entry("b", "B", 30)
+            ], "nextCursor": "second"}}),
+            json!({"id": 3, "result": {"data": [entry("a", "latest A", 40)], "nextCursor": "third"}}),
+            json!({"id": 4, "result": {"data": [entry("c", "C", 5)], "nextCursor": "unused"}}),
+        ];
+        write_history_fixture(&executable, &log, &replies);
+        let binary = CodexBinary::resolve_at(&executable, false).await.unwrap();
+        let mut client = ShortLivedAppServer::spawn_with_binary(&root, &binary).unwrap();
+        let items = list_history_inner(&mut client, None, Some(3))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let requests = std::fs::read_to_string(log).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (
+                    item.thread_id.0.as_str(),
+                    item.title.as_deref(),
+                    item.last_active_ms
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("a", Some("latest A"), 40_000),
+                ("b", Some("B"), 30_000),
+                ("c", Some("C"), 5_000)
+            ]
+        );
+        let pages: Vec<Value> = requests
+            .lines()
+            .filter_map(|line| {
+                let request: Value = serde_json::from_str(line).unwrap();
+                (request["method"] == "thread/list").then(|| request["params"].clone())
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                thread_list_params(None, 3, None),
+                thread_list_params(None, 1, Some("second")),
+                thread_list_params(None, 1, Some("third"))
+            ]
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn history_reads_full_turn_pages_in_order_and_rejects_incomplete_results() {
         use crate::codex::app_server::CodexBinary;
-        use std::os::unix::fs::PermissionsExt;
 
         let first_page = json!({
             "data": [{ "items": [{ "type": "userMessage", "content": [
@@ -674,25 +770,7 @@ mod tests {
                 json!({ "id": 3, "result": first_page }),
                 last_reply,
             ];
-            let mut script = format!(
-                "#!/bin/sh\nif [ \"$1\" = '--version' ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\n",
-                "codex-cli 99.0.0"
-            );
-            for (index, reply) in replies.iter().enumerate() {
-                script.push_str(&format!(
-                    "IFS= read -r frame || exit 10\nprintf '%s\\n' \"$frame\" >> '{}'\nprintf '%s\\n' '{}'\n",
-                    log.display(), reply
-                ));
-                if index == 0 {
-                    script.push_str(&format!(
-                        "IFS= read -r frame || exit 11\nprintf '%s\\n' \"$frame\" >> '{}'\n",
-                        log.display()
-                    ));
-                }
-            }
-            script.push_str("while IFS= read -r frame; do :; done\n");
-            std::fs::write(&executable, script).unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_history_fixture(&executable, &log, &replies);
             let binary = CodexBinary::resolve_at(&executable, false).await.unwrap();
             let mut client = ShortLivedAppServer::spawn_with_binary(&root, &binary).unwrap();
             let warning = client

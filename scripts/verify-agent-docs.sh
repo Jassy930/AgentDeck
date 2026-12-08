@@ -70,6 +70,8 @@ require_link docs/QUALITY.md scripts/verify-offline-tests.sh
 require_link docs/QUALITY.md .github/workflows/offline-ci.yml
 require_link .github/workflows/offline-ci.yml scripts/verify-offline-tests.sh
 
+require_link docs/plans/2026-09-22-desktop-history-readonly-implementation.md 'PR #22 重试与键盘导航修复验收'
+
 legacy_tool="g""stack"
 legacy_tool_upper="G""STACK"
 legacy_owner="garry""tan"

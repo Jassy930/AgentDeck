@@ -291,7 +291,7 @@ macOS 进程组存在性查询在组仅剩僵尸进程时可能返回 `EPERM`；
 - 本轮仅真实历史 list/read，未发送模型 prompt；alpha.16 的完整 lifecycle E2E
   仍未验收。上述回执补齐上一节因版本不匹配而未完成的真实增量读取验证。
 
-## 2026-09-23：PR #20 重试与键盘导航修复验收
+## 2026-09-23：PR #22 重试与键盘导航修复验收
 
 - 25 项 desktop 测试、完整离线门禁、desktop selfcheck、绑定当前 checkout daemon 的
   CLI selfcheck、格式与文档检查通过。bundle verify 使用显式 fake daemon，验证实际

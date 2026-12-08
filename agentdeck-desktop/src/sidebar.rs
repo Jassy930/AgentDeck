@@ -580,8 +580,7 @@ fn session_row(
                 .child(text)
         })
         .on_click(cx.listener(move |shell, _, window, cx| {
-            shell.sidebar_focus.focus(window);
-            shell.open_session(payload.clone(), cx);
+            shell.click_sidebar_session(payload.clone(), window, cx);
         }));
 
     button.interactivity().tooltip(move |window, cx| {
