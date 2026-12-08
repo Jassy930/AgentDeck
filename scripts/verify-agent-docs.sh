@@ -26,12 +26,60 @@ require_absent_string() {
     -g '!.build/**' \
     -g '!.git/**' \
     -g '!.worktrees/**' \
-    -g '!scripts/verify-agent-docs.sh' >/tmp/agentdeck-doc-check.txt; then
-    cat /tmp/agentdeck-doc-check.txt >&2
-    rm -f /tmp/agentdeck-doc-check.txt
+    -g '!scripts/verify-agent-docs.sh' >&2; then
     fail "forbidden project-level external skill binding found"
   fi
-  rm -f /tmp/agentdeck-doc-check.txt
+}
+
+plan_status() {
+  awk 'NR > 1 && NF { print; exit }' "$1"
+}
+
+check_plans() {
+  local root=docs/plans
+  local file dir status target sources source
+  while IFS= read -r file; do
+    dir=$(dirname "$file")
+    status=$(plan_status "$file")
+    case "$status" in
+      '状态：active')
+        [[ "$dir" == "$root" ]] || fail "$file: active 计划应位于 $root"
+        ;;
+      '状态：done'|'状态：superseded-by '*)
+        [[ "$dir" == "$root/completed" ]] || fail "$file: 已结束的计划应放入 completed/"
+        if [[ "$status" != '状态：done' ]]; then
+          target=${status#'状态：superseded-by '}
+          [[ "$target" =~ ^(\.\./)?[0-9]{4}-[0-9]{2}-[0-9]{2}-[^/[:space:]]+\.md$ && -f "$dir/$target" && ! "$file" -ef "$dir/$target" ]] ||
+            fail "$file: 替代计划无效: $target"
+        fi
+        ;;
+      *) fail "$file: 标题后缺少合法的状态行" ;;
+    esac
+  done < <(find "$root" -name '*.md' -type f ! -path "$root/README.md")
+
+  sources=$(awk '
+    /^## / { sources = ($0 == "## 当前事实源") }
+    sources && /^- / { sub(/^- \[[^]]+\]\(/, ""); sub(/\)$/, ""); print }
+  ' "$root/README.md")
+  [[ -n "$sources" ]] || fail "$root/README.md: 当前事实源列表为空"
+  while IFS= read -r source; do
+    require_file "$root/$source"
+    [[ "$(plan_status "$root/$source")" == '状态：active' ]] ||
+      fail "$root/README.md: 当前事实源须为 active: $source"
+  done <<< "$sources"
+}
+
+check_adapter_boundary() {
+  local from="$1" other="$2" result
+  # 只匹配 daemon 内部路径；协议里的同名 vendor 类型及模块说明不构成依赖。
+  local base='\b(crate|super|agentdeckd)\s*::\s*'
+  local path="$base($other\b|\{[^;]*?\b$other\b)|(?<!:)\b$other\s*::"
+  if rg -n -U --type rust --pcre2 "//[^\n]*(*SKIP)(*F)|\"[^\"\n]*\"(*SKIP)(*F)|$path" "agentdeckd/src/$from"; then
+    fail "N3: agentdeckd/src/$from 引用了 $other 模块"
+  else
+    result=$?
+    [[ "$result" == 1 ]] || fail "N3: 无法扫描 agentdeckd/src/$from (rg $result)"
+  fi
 }
 
 require_file AGENTS.md
@@ -69,6 +117,10 @@ require_link docs/QUALITY.md scripts/verify-agent-docs.sh
 require_link docs/QUALITY.md scripts/verify-offline-tests.sh
 require_link docs/QUALITY.md .github/workflows/offline-ci.yml
 require_link .github/workflows/offline-ci.yml scripts/verify-offline-tests.sh
+
+check_plans
+check_adapter_boundary codex claude_code
+check_adapter_boundary claude_code codex
 
 require_link docs/plans/2026-09-22-desktop-history-readonly-implementation.md 'PR #22 重试与键盘导航修复验收'
 

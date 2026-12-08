@@ -1,7 +1,9 @@
 # agentdeckd 最小稳定边界设计
 
+状态：active
+
 日期：2026-08-17
-状态：生命周期、累计 streaming、持久 CLI 与运行记录已实现；验收证据见 docs/AGENTDECKD_STATUS.md
+实施记录：生命周期、累计 streaming、持久 CLI 与运行记录已实现；验收证据见 docs/AGENTDECKD_STATUS.md
 
 ## 决策摘要
 

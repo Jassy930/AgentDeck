@@ -4,4 +4,4 @@
 
 ## 当前归档
 
-- `2026-06-27-original-pdw.md` — v0.1 最初产品定义（Local Coding Agent Workbench）。Projects/Tasks/Runs 实体定义在 v0.4 Workbench design 时会被引用。被 `docs/plans/2026-06-30-unified-shell-v02-design.md` 取代。
+- `2026-06-27-original-pdw.md` — v0.1 最初产品定义（Local Coding Agent Workbench）。Projects/Tasks/Runs 实体定义在 v0.4 Workbench design 时会被引用。被 `docs/plans/completed/2026-06-30-unified-shell-v02-design.md` 取代。

@@ -2,17 +2,20 @@
 
 本文件只作为仓库地图和执行规则，不承载详细百科。更深的产品、架构、诊断和计划信息必须写入下游文档，并随代码同步更新。
 
-## 必读顺序
+## 按改动范围阅读与验证
 
-1. `NORTH_STAR.md`：产品北极星和当前必赢目标。
-2. `README.md`：当前用户可见能力、架构摘要、构建与测试命令。
-3. `ARCHITECTURE.md`：GPUI 重启基线、稳定分层边界和后端不变量。
-4. `docs/index.md`：文档记录系统导航。
-5. `docs/AGENT_DIAGNOSTICS.md`：自检、诊断日志和 failure code（含 CC adapter failure codes）。
-6. `docs/AGENTDECKD_STATUS.md`：daemon 当前功能完整度、证据边界和关键缺口。
-7. `docs/QUALITY.md`：GPUI P0、共享 Core、backend 和文档质量门禁。
-8. `docs/plans/README.md` 与 `docs/plans/`：设计文档和实施计划规则。当前 macOS 实现只以 `docs/plans/2026-08-17-gpui-desktop-reset-design.md` / implementation 与 `docs/plans/2026-09-22-desktop-history-readonly-implementation.md` 为事实源；desktop 接入前的 daemon 边界以 `docs/plans/2026-08-17-agentdeckd-minimum-stable-boundary-design.md` 和 Codex 生命周期 ADR 为事实源。旧 AppKit 计划是历史记录，不定义当前桌面迭代顺序。
-9. `protocol/SPIKE_FINDINGS.md` 与 `protocol/`：Codex app-server 协议事实源。
+产品目标见 [NORTH_STAR.md](NORTH_STAR.md)，用户可见行为见 [README.md](README.md)。跨范围改动合并对应行的门禁。
+
+| 改动范围 | 阅读入口 | 验证章节 |
+| --- | --- | --- |
+| Desktop（GPUI、typed client、桌面打包脚本） | [架构](ARCHITECTURE.md)、[现行桌面计划](docs/plans/README.md#gpui-桌面) | [GPUI 开发门禁](docs/QUALITY.md#gpui-macos-开发-p0-门禁)，交互改动加做[桌面人工冒烟](docs/QUALITY.md#桌面人工冒烟) |
+| daemon 与协议（adapter、IPC、记录、诊断） | [架构](ARCHITECTURE.md)、[daemon 状态](docs/AGENTDECKD_STATUS.md)、[诊断](docs/AGENT_DIAGNOSTICS.md)、[当前事实源](docs/plans/README.md#当前事实源)。Codex wire 协议查 [spike 与官方快照](protocol/SPIKE_FINDINGS.md) | [daemon 与 CLI](docs/QUALITY.md#daemon-与-cli)，IPC 类型变更加做 [schema 漂移测试](docs/QUALITY.md#agentdeck-ipc-schema-漂移测试) |
+| CLI | [用户命令](README.md)、[daemon 状态](docs/AGENTDECKD_STATUS.md)、[诊断](docs/AGENT_DIAGNOSTICS.md) | [daemon 与 CLI](docs/QUALITY.md#daemon-与-cli) |
+| iOS 与 Swift 共享模型 | [架构](ARCHITECTURE.md)、[UIKit 设计](docs/plans/completed/2026-07-03-ios-uikit-frontend-design.md) | [Swift Core 与 iOS Simulator](docs/QUALITY.md#swift-core-门禁) |
+| 发版 | [发布与安装](docs/RELEASE.md)、[发版流程](.agents/skills/agentdeck-release/SKILL.md) | [原生打包与归档门禁](docs/QUALITY.md#release-包门禁) |
+| 仅文档 | [文档索引](docs/index.md)、[计划状态、事实源与归档](docs/plans/README.md) | [文档结构检查](docs/QUALITY.md#文档结构检查) |
+
+工作区与平台专项门禁见[按变更范围选择验证](docs/QUALITY.md#按变更范围选择验证)。真实 vendor E2E 须先取得用户确认，再按[门控 E2E 测试](docs/QUALITY.md#门控-e2e-测试)执行。
 
 ## 项目边界
 
@@ -25,7 +28,7 @@
 - `protocol/` 中 Codex schema 必须来自官方 `codex app-server generate-json-schema`，不要手写或逆向猜测协议（K8）。
 - AgentDeck 不读取、不保存、不转发任何 vendor token（Codex 或 Claude Code）；CC 历史走 CC 原生接口，不建 `cc-meta/` 目录（K9、N8）。
 - AgentDeck 管理的 run record 与 diagnostic log 写入 `~/Library/Application Support/AgentDeck/`（Linux 为 `~/.local/share/AgentDeck/`，Windows 为 `%LOCALAPPDATA%\AgentDeck\`）；Windows 缺少 LOCALAPPDATA 时回退用户目录下 `AppData\Local`。不得写入用户项目 git（K5）。
-- `Sources/AgentDeckMobileCore/` 是 iOS 使用的平台无关 Swift 层，禁止 import AppKit/UIKit；macOS GPUI target 不依赖它。`ios/` 是 fixture 驱动的 UIKit companion 前端，唯一数据入口是 `MobileSessionSource`，本期不含网络代码（设计见 `docs/plans/2026-07-03-ios-uikit-frontend-design.md`）。
+- `Sources/AgentDeckMobileCore/` 是 iOS 使用的平台无关 Swift 层，禁止 import AppKit/UIKit；macOS GPUI target 不依赖它。`ios/` 是 fixture 驱动的 UIKit companion 前端，唯一数据入口是 `MobileSessionSource`，本期不含网络代码（设计见 `docs/plans/completed/2026-07-03-ios-uikit-frontend-design.md`）。
 
 ## 工作规则
 
@@ -37,87 +40,6 @@ macOS/Linux/Windows 打包和证据边界以 `docs/RELEASE.md` 为准；发版�
 - 每个阶段性工作结束后，整理工作区并查看 `git status --short --branch`。
 - 不添加 co-author / Codex 合作者信息。
 - 不把本地构建产物、运行记录、诊断日志、token、`.env` 或用户项目数据提交进仓库。
-
-## 验证入口
-
-按变更范围选择最小但足够的验证：
-
-```bash
-cargo test -p agentdeck-desktop
-cargo run -p agentdeck-desktop -- --selfcheck
-./script/build_and_run.sh --verify
-swift test
-scripts/verify-agent-docs.sh
-```
-
-涉及 GPUI 桌面时至少运行 desktop test、desktop selfcheck 和真实 bundle verify。涉及 daemon、IPC、记录、诊断、协议翻译时至少运行 `scripts/verify-offline-tests.sh`、对应 focused test 和绑定当前 checkout daemon 的 CLI selfcheck。标准 workspace Cargo tests 默认离线；真实 vendor process、session、prompt、history 和 auth 只有 `AGENTDECK_E2E=1` 才启用，运行前仍须取得用户确认。涉及 `AgentDeckMobileCore` 或 iOS 时运行 `swift test`；涉及诊断、日志或数据目录时同时运行 daemon diagnostics report。
-
-多平台 release 使用 `scripts/release/` 的原生打包与归档 smoke，不调用开发 build/run 脚本。
-Windows 平台分支还需在原生 Windows CI 运行 EXE/路径/进程树 fixture；交叉 `cargo check`
-或 macOS 通过不能代替 Windows 执行证据。具体门禁和未验收项目见 `docs/QUALITY.md`。
-
-### iOS 前端验证
-
-```bash
-# iOS 工程生成 + 构建 + 单测（fixture 驱动，无真实链路）
-cd ios && xcodegen generate && \
-  xcodebuild -project AgentDeckMobile.xcodeproj -scheme AgentDeckMobile \
-    -destination 'platform=iOS Simulator,name=iPhone 17' test
-```
-
-涉及 `Sources/AgentDeckMobileCore/` 或 `ios/` 时至少运行 `swift test` 与上述 iOS 测试。
-
-### 统一接口层补充验证
-
-```bash
-# 先构建当前 checkout 的 daemon 与 CLI
-cargo build --locked \
-  -p agentdeckd --bin agentdeckd \
-  -p agentdeck-cli --bin agentdeck
-
-# 打印 IPC 协议 JSON Schema（可与快照核对）
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-schema protocol schema
-
-# 核对快照与代码是否同步（漂移测试也随 cargo test 自动运行）
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-schema protocol schema \
-  | diff - protocol/agentdeck/agentdeck-protocol.schema.json \
-  && echo "schema in sync"
-
-# 通过 CLI 执行 IPC + logging 自检
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-selfcheck selfcheck
-
-# 默认离线 workspace 门禁；marker shim 验证不会启动真实 vendor
-scripts/verify-offline-tests.sh
-
-# 门控 E2E（本地执行，需要 codex login；默认 cargo test 跳过）
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" AGENTDECK_E2E=1 \
-  cargo test -p agentdeck-cli --test e2e_codex -- --nocapture
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" AGENTDECK_E2E=1 \
-  cargo test -p agentdeck-cli --test e2e_claude_code -- --nocapture
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" AGENTDECK_E2E=1 \
-  cargo test -p agentdeck-cli --test e2e_cross_agent_history -- \
-  --nocapture --test-threads=1
-```
-
-默认测试是否保持离线由 `scripts/verify-offline-tests.sh` 守护：它使用临时 HOME 隔离用户
-vendor history 与默认 AgentDeck data dir，
-并让 PATH 中的 `codex` / `claude` marker shim 在被执行时立即失败。unset 与 `0` 各跑
-完整 workspace；空值、`false` 和其他非 `1` 值跑全部 gated integration targets，Rust
-单测同时覆盖 gate 的纯值矩阵。普通 Cargo passed 不能替代单独授权、显式
-`AGENTDECK_E2E=1` 的真实 vendor E2E。现状见 `docs/AGENTDECKD_STATUS.md` 和
-`docs/QUALITY.md`。
-
-协议 schema 漂移测试随标准 `cargo test` 运行；改动 `agentdeck-protocol` 中的类型后须用以下命令重新生成快照：
-
-```bash
-UPDATE_SCHEMA=1 cargo test -p agentdeck-protocol schema_matches_committed_snapshot
-```
 
 ## 浏览与外部资料
 

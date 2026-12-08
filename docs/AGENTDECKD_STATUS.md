@@ -5,11 +5,11 @@
 
 - 首次盘点基线：`7bebadc`（2026-08-17）
 - 2026-12-08 复核基线为 `70fa30e`，AgentDeck IPC 当前为 **v11**。v4 引入累计消息，v5 增加历史 warnings，v11 增加外部输入来源。
-  六条原始 issue 的判定、复现与验收范围见 [M0 剩余缺口评估](plans/2026-12-08-agentdeckd-m0-gap-review.md)。
+  六条原始 issue 的判定、复现与验收范围见 [M0 剩余缺口评估](plans/completed/2026-12-08-agentdeckd-m0-gap-review.md)。
 - M0 历史验证：2026-09-21，基于 `32f10e6` 的变更。完整离线门禁、8 项实际 CLI
   fake 集成、Swift 和 CLI 自检通过；真实 Codex 四轮 M0 在下述临时配置覆盖环境通过，
   当时的本机默认配置与 0.145.0 不兼容，历史列表首轮超时、复验通过但耗时接近 deadline。
-  iOS iPhone 17 Simulator 已执行 21 项测试且全部通过。详见 [M0 CLI 实施记录](plans/2026-09-21-backend-m0-cli-implementation.md)。
+  iOS iPhone 17 Simulator 已执行 21 项测试且全部通过。详见 [M0 CLI 实施记录](plans/completed/2026-09-21-backend-m0-cli-implementation.md)。
 - 当前桌面边界：GPUI 桌面已连接 daemon，使用 `AgentList`、`History` 与新建会话、续聊所需的
   SessionStart / TurnStart / TurnCancel / ActionDecision，以及 CC 权限模式的 VendorControl。Claude Code 续聊已真实验证，
   Codex 从桌面发送未验证，本页其余 backend 能力仍不能视为桌面端可用能力。
@@ -101,7 +101,7 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 
 ## 当前验收边界
 
-- 2026-12-08，#5 在 `0edc721`（含 #4、#6）使用固定版 `codex-cli 0.155.0-alpha.16` 和本机配置首次通过。四轮共用同一 PID/threadId，第三轮取消后第四轮成功。唯一 SessionClosed、子进程回收以及同一记录内唯一的 header/footer 均已核对。[真实复验](plans/2026-12-08-agentdeckd-m0-gap-review.md#真实复验)
+- 2026-12-08，#5 在 `0edc721`（含 #4、#6）使用固定版 `codex-cli 0.155.0-alpha.16` 和本机配置首次通过。四轮共用同一 PID/threadId，第三轮取消后第四轮成功。唯一 SessionClosed、子进程回收以及同一记录内唯一的 header/footer 均已核对。[真实复验](plans/completed/2026-12-08-agentdeckd-m0-gap-review.md#真实复验)
 - **#10 本地 Codex M0 技术验收已完成。** 同提交通过本地默认离线门禁，失败诊断引用有替身回执，真实会话只声明 `streamingMessages`。GitHub 上 #3、#7 已关闭，正式关闭 #10 仍待 #4、#5、#6 链接证据并关闭，以及该提交的 `Offline CI / offline` 通过。
 - #4 的累计 streaming、#5 的持久连接用例及 #6 的生产记录/诊断已实现。#4 的取消竞态和耗时来源已由离线 owner 测试验证，覆盖供应方三种终态以及携带、缺省 durationMs 的情形。#6 的同目录重复 ID 拒绝、换 ID 重试及较早诊断引用已由实际 CLI/daemon 和 vendor 替身覆盖。#8 历史修改及 #9 CLI 控制独立于 Codex M0。
 - 2026-09-21 的历史验收在 Codex 0.145.0、当时 checkout 的 daemon、`AGENTDECK_E2E=1` 下通过（首版 58.39 秒，PR 修复后复验 50.40 秒）。临时 PATH launcher 使用 `-c features.context_management=false` 覆盖本机不兼容配置；全局配置未改，原生登录未复制。

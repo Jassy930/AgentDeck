@@ -3,35 +3,21 @@
 本页集中当前仍有效、可机械执行的质量入口。桌面端已经重置为 GPUI 最小壳，旧
 AppKit 功能对等清单和覆盖率基线不再适用。
 
-## 常用验证命令
+## daemon 与 CLI
+
+涉及 daemon、adapter、IPC、记录、诊断、协议翻译或 CLI 时，运行离线 workspace 门禁、与改动对应的 focused test，以及绑定当前 checkout daemon 的 CLI selfcheck。
 
 ```bash
-# GPUI 桌面
-cargo check -p agentdeck-desktop
-cargo test -p agentdeck-desktop
-cargo run -p agentdeck-desktop -- --selfcheck
-bash -n script/build_and_run.sh
-./script/build_and_run.sh --verify
-
-# iOS 共用 Swift Core
-swift test
-
-# 默认离线的 Rust workspace 门禁
 scripts/verify-offline-tests.sh
 
-# 上述 tripwire 内执行的标准 Cargo 命令
-env -u AGENTDECK_E2E cargo test --workspace --locked
-
-# 绑定当前 checkout daemon 的 CLI selfcheck
 cargo build --locked \
   -p agentdeckd --bin agentdeckd \
   -p agentdeck-cli --bin agentdeck
 AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-selfcheck selfcheck
-
-scripts/verify-agent-docs.sh
+  ./target/debug/agentdeck --data-dir /tmp/agentdeck-selfcheck selfcheck
 ```
+
+诊断、日志或数据目录变更还须运行 `./target/debug/agentdeckd --diagnostics-report`。focused test 示例见[按变更范围选择验证](#按变更范围选择验证)，标准 workspace 测试命令为 `env -u AGENTDECK_E2E cargo test --workspace --locked`。
 
 `scripts/verify-offline-tests.sh` 在临时目录创建会写 marker 并失败的 `codex` / `claude`
 shim，把它们放到 PATH 首位，并使用临时 HOME 隔离用户 vendor history 与
@@ -101,6 +87,7 @@ Unix release 验证使用 `scripts/release/package.sh` 和 `scripts/release/smok
 
 ```bash
 cargo fmt --check -p agentdeck-desktop
+cargo check -p agentdeck-desktop
 cargo test -p agentdeck-desktop
 cargo run -p agentdeck-desktop -- --selfcheck
 bash -n script/build_and_run.sh
@@ -230,10 +217,13 @@ screencapture -x -o -l <WINID> /tmp/agentdeck-shot.png
 ## Swift Core 门禁
 
 `Package.swift` 只承载 iOS 使用的 `AgentDeckMobileCore`。改动
-`Sources/AgentDeckMobileCore/`、协议 Swift mirror 或 `Tests/AgentDeckMobileCoreTests/` 时运行：
+`Sources/AgentDeckMobileCore/`、协议 Swift mirror、`Tests/AgentDeckMobileCoreTests/` 或 `ios/` 时，运行 Swift 单测和 fixture 驱动的 iOS Simulator 测试：
 
 ```bash
 swift test
+(cd ios && xcodegen generate && \
+  xcodebuild -project AgentDeckMobile.xcodeproj -scheme AgentDeckMobile \
+    -destination 'platform=iOS Simulator,name=iPhone 17' test)
 ```
 
 macOS 桌面不得重新依赖 Swift target；共享 Core 测试也不得重新导入已经删除的
@@ -247,9 +237,9 @@ macOS 桌面不得重新依赖 Swift target；共享 Core 测试也不得重新�
 | 桌面 bundle 或启动脚本 | `bash -n script/build_and_run.sh`、`./script/build_and_run.sh --verify` |
 | release 打包或发布 CI | `scripts/release/` 静态检查与自检、各原生目标 package/smoke、完整集合和 SHA256 回验；见 [RELEASE.md](RELEASE.md) |
 | Windows 路径、原生 EXE、进程树与 IPC | Windows 原生 daemon/desktop/CLI fixture 测试、PowerShell 脚本自检、实际 ZIP 烟测；不启动真实 vendor |
-| Swift Core / iOS 共享模型 | `swift test`；涉及 iOS 时再跑 iOS Simulator 测试 |
-| daemon、adapter、record、diagnostics | `scripts/verify-offline-tests.sh`、对应 focused test，以及通过 `AGENTDECK_DAEMON_BIN` 绑定当前 checkout 的 CLI selfcheck |
-| agentdeck-protocol | `cargo test -p agentdeck-protocol`；漂移时按下文重生成 schema |
+| Swift Core / iOS | [Swift 单测与 iOS Simulator 测试](#swift-core-门禁) |
+| daemon、adapter、record、diagnostics、CLI | [离线门禁、focused test 与当前 checkout 自检](#daemon-与-cli) |
+| agentdeck-protocol | [daemon 与 CLI 门禁](#daemon-与-cli)、protocol crate 测试及 [IPC schema 漂移测试](#agentdeck-ipc-schema-漂移测试) |
 | Linux 输入法、`third_party/xim-ctext`、gpui 升级 | `cargo test -p xim-ctext`；在 dt 用 `scripts/linux-ime/x11.sh`（ibus/fcitx5，zh_CN）和 `wayland.sh` 无头回归，见 `LINUX_DESKTOP.md` |
 | `third_party/gpui-component`（0.5.1 补丁：Markdown 列表项正文折行）、gpui-component 升级 | `cargo test -p agentdeck-desktop`；临时 example 把含超长嵌套列表项的 Markdown 放进窄容器截图，确认行尾不被裁切；升级到 0.6+ 时删除补丁与目录 |
 | 文档、AGENTS、计划规则 | `scripts/verify-agent-docs.sh` |
@@ -406,6 +396,8 @@ AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" AGENTDECK_E2E=1 \
   --nocapture --test-threads=1
 ```
 
+运行前须取得用户对真实 vendor E2E 的明确确认。
+
 **当前门控机制：** 所有真实 session、prompt、history、auth 和 vendor process 测试只在
 环境变量 `AGENTDECK_E2E` 的值严格等于 `1` 时进入。未设置、空值、`0`、`false` 和
 其他值都会在任何真实 vendor I/O 前提前返回；这些测试不是 `#[ignore]`，因此在标准
@@ -448,7 +440,9 @@ real-vendor shape 路径都会在 vendor I/O 前返回，不需要 vendor 登录
 - `AGENTS.md` 链接到项目北极星、README、架构、诊断、质量、计划和协议事实源。
 - `README.md` 链接到架构、文档索引和质量文档。
 - 项目没有重新引入已剥离的外部 skill 强制绑定。
-- `docs/plans/README.md` 存在，计划文档不再只是散落文件。
+- 计划 README 的「当前事实源」逐项指向存在的 `active` 计划。
+- 每份计划开头有合法状态，所在目录符合归档规则，`superseded-by` 指向存在的计划文件。
+- daemon 的 Codex 与 Claude Code 模块互不引用（N3），报错标出方向和源码位置。
 
 默认 `Offline CI / offline` check 会执行该脚本；新增或移动事实源文档时必须同步更新
 脚本及本页入口。

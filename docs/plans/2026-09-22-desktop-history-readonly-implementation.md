@@ -1,5 +1,7 @@
 # GPUI 桌面接入真实会话（只读历史）实施记录
 
+状态：active
+
 日期：2026-09-22
 
 ## Goal
@@ -568,7 +570,7 @@ macOS 进程组存在性查询在组仅剩僵尸进程时可能返回 `EPERM`；
   已测行高全部清零，总高约等于视口加 overdraw，滑块几乎占满或被隐藏。
 - 列表改用 `measure_all()`：读完历史的首帧量出全部行高；`VisibleRows::sync` 返回首个变动块之后的
   行区间，交给 `ListState::splice` 只重排尾部，前面的行高与滚动锚点保留。
-- 参照 AppKit 版 turn rail（`2026-05-20-conversation-turn-rail-design.md`）做了精简版：右侧每条用户消息一个点，
+- 参照 AppKit 版 turn rail（`completed/2026-05-20-conversation-turn-rail-design.md`）做了精简版：右侧每条用户消息一个点，
   当前轮高亮、tooltip 摘要、点击跳转；不在底部时右下角显示“回到最新”按钮。
   未做 rail 上滚轮按轮跳转。
 - 2026-10-28 补 Dock 式放大：rail 记下光标 y，`rail_layout` 按余弦权重拉开光标附近的间距（光标处每点多占 14px），

@@ -254,14 +254,10 @@ macOS 开发前置环境：
 - Rust 1.96+
 - Xcode 26 或相应 Command Line Tools
 
-最小开发循环：
+在 macOS 从源码构建并启动桌面端：
 
 ```bash
-cargo check -p agentdeck-desktop
-cargo test -p agentdeck-desktop
-cargo run -p agentdeck-desktop -- --selfcheck
 ./script/build_and_run.sh
-./script/build_and_run.sh --verify
 ```
 
 `script/build_and_run.sh` 是 macOS 桌面开发 build/run 入口。它构建
@@ -287,47 +283,7 @@ Codex 桌面应用里的 Run action 已指向该脚本：
 
 ## 测试
 
-```bash
-# 新 GPUI 桌面壳
-cargo test -p agentdeck-desktop
-cargo run -p agentdeck-desktop -- --selfcheck
-
-# iOS 共用 Swift Core
-swift test
-
-# 默认离线的 Rust workspace 门禁（含 vendor marker tripwire）
-scripts/verify-offline-tests.sh
-
-# 直接运行同一套标准 workspace 测试
-env -u AGENTDECK_E2E cargo test --workspace --locked
-
-# 用当前 checkout 构建的 daemon 执行 CLI selfcheck
-cargo build --locked \
-  -p agentdeckd --bin agentdeckd \
-  -p agentdeck-cli --bin agentdeck
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-selfcheck selfcheck
-
-# 协议 schema 漂移
-AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" \
-  ./target/debug/agentdeck \
-  --data-dir /tmp/agentdeck-schema protocol schema \
-  | diff - protocol/agentdeck/agentdeck-protocol.schema.json
-
-# 文档结构
-scripts/verify-agent-docs.sh
-```
-
-只有改动对应层时才运行其门禁。
-
-标准 `cargo test --workspace --locked` 默认不启动 `codex` / `claude`，也不读取用户
-vendor history；所有真实 vendor process、session、prompt、history 和 auth 路径只在
-`AGENTDECK_E2E` 的值严格等于 `1` 时启用。`scripts/verify-offline-tests.sh` 会把 marker
-shim 放到 PATH 首位，并使用临时 HOME 隔离用户 vendor history 与默认 AgentDeck data dir：unset 和 `0` 各跑完整
-workspace，空值、`false` 和其他值跑全部 gated integration targets，每次都断言 marker
-不存在。普通 Cargo 测试中的 E2E 提前跳过仍会显示 passed，因此该结果不等于真实
-Codex / Claude Code E2E 证据；完整边界见 [docs/QUALITY.md](docs/QUALITY.md)。
+按改动范围选择[质量与验证门禁](docs/QUALITY.md#按变更范围选择验证)。默认测试离线执行，真实 vendor 会话须另行授权，验收边界见[门控 E2E 测试](docs/QUALITY.md#门控-e2e-测试)。
 
 ## 当前桌面切片
 
@@ -341,7 +297,7 @@ desktop 已通过 typed local client 接入 daemon 的历史读取、新建会�
    标记、桌面默认折叠。
 2. 持久 CLI 四轮曾在 0.145.0 的临时配置覆盖环境通过，包含累计 streaming、同 PID/threadId
    复用、取消后继续、回收与记录读回；升级后的 lifecycle E2E 尚未重跑，
-   证据见 [M0 CLI 实施记录](docs/plans/2026-09-21-backend-m0-cli-implementation.md)。
+   证据见 [M0 CLI 实施记录](docs/plans/completed/2026-09-21-backend-m0-cli-implementation.md)。
 3. Claude Code 续聊已接入（2026-10-20）：daemon 以 stream-json 双向常驻会话驱动 CC，
    桌面接上事件流、输入框、停止与审批，并提供从主页 agent 卡片新建会话与填写工作目录的入口，见
    [CC 交互会话设计](docs/plans/2026-10-20-cc-interactive-session-design.md)。新建入口的实现不代表真实 vendor 验收完成；

@@ -20,11 +20,11 @@
 
 ## 计划与历史
 
-- `plans/README.md`：设计文档和实施计划的命名、内容和归档规则。
+- [计划规则与当前事实源](plans/README.md)列出仍指导实现的计划。根目录保留 `active` 计划，已完成或被替代的计划见[归档目录](plans/completed/)。
 - `plans/*-design.md`：功能设计、架构取舍和验收标准。
 - `plans/*-implementation.md`：可执行实施步骤、验证命令和收口记录。
-- `plans/2026-10-25-release-phase-one-design.md` / `plans/2026-10-25-release-phase-one-implementation.md`：第一期多平台打包边界与实施入口。
-- `plans/2026-10-25-release-phase-two-design.md` / `plans/2026-10-25-release-phase-two-implementation.md`：Linux ARM64 和 Windows x64 平台适配、打包与验证。
+- `plans/completed/2026-10-25-release-phase-one-design.md` / `plans/completed/2026-10-25-release-phase-one-implementation.md`：第一期多平台打包边界与实施入口。
+- `plans/completed/2026-10-25-release-phase-two-design.md` / `plans/completed/2026-10-25-release-phase-two-implementation.md`：Linux ARM64 和 Windows x64 平台适配、打包与验证。
 
 ### GPUI 桌面端重启（2026-08-17，当前）
 
@@ -41,21 +41,21 @@
 
 - `plans/2026-08-17-codex-app-server-lifecycle-adr.md`：决定由 `agentdeckd` 直接持有 session-scoped Codex app-server stdio 子进程，不采用 managed daemon/proxy。
 - `plans/2026-08-17-agentdeckd-minimum-stable-boundary-design.md`：desktop 接入前的 Codex-only M0、生命周期、不变量和验收门禁；代码及验证状态见 `AGENTDECKD_STATUS.md`。
-- `plans/2026-09-21-backend-m0-cli-implementation.md`：累计 streaming、持久 CLI、生产记录/诊断与本地验证证据。
-- `plans/2026-12-07-herdr-core-backend-evaluation.md`：评估后端切到 herdr-core（hc）与多 agent 编排接入方式；结论是不全量替换，推荐让 AgentDeck 会话经代理终端加入 hc 网络（C′），待用户拍板。
+- `plans/completed/2026-09-21-backend-m0-cli-implementation.md`：累计 streaming、持久 CLI、生产记录/诊断与本地验证证据。
+- `plans/2026-12-07-herdr-core-backend-evaluation.md`：评估后端切到 herdr-core（hc）与多 agent 编排接入方式；结论是不全量替换，推荐让 AgentDeck 会话经代理终端加入 hc 网络（C′），第一阶段已有下列设计与验收记录。
 - `plans/2026-12-07-herdr-terminals-readonly-design.md`：只读 demo——侧栏 “会话 / Herdr” tab 经 agentdeckd（协议 v10 `TerminalList` / `TerminalRead`）查看 hc 里的 agent 终端；映射规则、刷新方式与验收。
 - `plans/2026-12-07-hc-proxy-phase1-design.md`：C′ 第一阶段——CC 会话经代理终端加入 hc 网络（本地 IPC、状态机、协议 v11 `UserMessage.origin`、桌面来源标记），含忙时 `send --wait` 实测与离线验收。
-- `plans/2026-12-07-hc-proxy-phase1-review.md`：C′ 第一阶段五轮 Codex 评审记录（11→6→5→4→0 条必须修），含每轮回归对照和第五轮 B 档遗留。
-- `plans/2026-12-07-herdr-core-install-survey.md`：AgentDeck 自带安装 herdr-core 的调研：本机缺失时调官方用户级安装器，远端用 `hc machine add --install`，C′ 两端最低 0.1.23。
+- `plans/completed/2026-12-07-hc-proxy-phase1-review.md`：C′ 第一阶段五轮 Codex 评审记录（11→6→5→4→0 条必须修），含每轮回归对照和第五轮 B 档遗留。
+- `plans/completed/2026-12-07-herdr-core-install-survey.md`：AgentDeck 自带安装 herdr-core 的调研：本机缺失时调官方用户级安装器，远端用 `hc machine add --install`，C′ 两端最低 0.1.23。
 
 ### iOS 前端计划（2026-07-03）
 
-- `plans/2026-07-03-ios-uikit-frontend-design.md`：iOS UIKit companion 前端设计（fixture 驱动界面骨架，状态：Implemented）。
-- `plans/2026-07-03-ios-uikit-frontend-implementation.md`：iOS UIKit companion 前端实施计划（Task 1–15；文中 `AgentDeckCore` 是实施时原名，现名为 `AgentDeckMobileCore`）。
+- `plans/completed/2026-07-03-ios-uikit-frontend-design.md`：iOS UIKit companion 前端设计（fixture 驱动界面骨架，状态：Implemented）。
+- `plans/completed/2026-07-03-ios-uikit-frontend-implementation.md`：iOS UIKit companion 前端实施计划（Task 1–15；文中 `AgentDeckCore` 是实施时原名，现名为 `AgentDeckMobileCore`）。
 
 ### macOS AppKit 富文本渲染（2026-07-23，历史）
 
-- `plans/2026-07-23-native-markdown-table-rendering-implementation.md`：在现有 TextKit/NSAttributedString 管线中增加 GFM 表格识别、`NSTextTable` 原生布局、流式降级与像素快照门禁。
+- `plans/completed/2026-07-23-native-markdown-table-rendering-implementation.md`：在现有 TextKit/NSAttributedString 管线中增加 GFM 表格识别、`NSTextTable` 原生布局、流式降级与像素快照门禁。
 
 ## 协议资料
 

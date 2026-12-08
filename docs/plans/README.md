@@ -33,33 +33,29 @@
 - 代码落地后，如果 README、架构、诊断或质量规则变化，必须同步更新对应文档。
 - 不把计划文档变成完整日志。只保留未来 agent 需要复用的事实、命令和决策。
 
-## 当前目录状态
+## 状态与归档
 
-当前桌面实现的事实源：
+标题后的首段独占一行，写 `状态：active`、`状态：done` 或 `状态：superseded-by <文件>`。替代文件的路径相对于被替代计划所在目录。
 
-- `2026-08-17-gpui-desktop-reset-design.md`
-- `2026-08-17-gpui-desktop-reset-implementation.md`
-- `2026-09-21-gpui-desktop-shell-layout-implementation.md`
-- `2026-09-22-desktop-history-readonly-implementation.md`
-- `2026-10-09-desktop-visual-polish.md`
-- `2026-10-20-cc-interactive-session-design.md`
+- `active` 放在本目录，表示仍在执行、仍是现行事实源，或尚无证据判定已结束。
+- `done` 表示计划范围内的工作已结束，实施和验收证据仍按文中记录的范围解读。
+- `superseded-by` 表示已有后继方案，接手时沿路径查看。已完成和已替代的计划都用 `git mv` 移到 [completed/](completed/)，并更新仓库内引用。
+- 归档约定变化时同步 `AGENTS.md`、`docs/index.md` 和 `scripts/verify-agent-docs.sh`。旧 AppKit 计划只作历史记录，其中的 `AgentDeckCore` 是现有 `AgentDeckMobileCore` 的旧名。
 
-desktop 接入前的 daemon 目标事实源（已接受设计，尚未完成代码验收）：
+## 当前事实源
 
-- `2026-08-17-codex-app-server-lifecycle-adr.md`
-- `2026-08-17-agentdeckd-minimum-stable-boundary-design.md`
+### GPUI 桌面
 
-此前 AppKit 统一壳计划保留为历史记录，不再定义当前 macOS 桌面实现或默认迭代顺序。
-其中出现的 `AgentDeckCore` 是当时的模块名；当前移动共享模块统一为
-`AgentDeckMobileCore`，历史代码片段不作为当前构建入口。
+- [GPUI 桌面端重启设计](2026-08-17-gpui-desktop-reset-design.md)
+- [GPUI 桌面端重启实施计划](2026-08-17-gpui-desktop-reset-implementation.md)
+- [GPUI 桌面外壳布局实施](2026-09-21-gpui-desktop-shell-layout-implementation.md)
+- [GPUI 桌面接入真实会话（只读历史）实施记录](2026-09-22-desktop-history-readonly-implementation.md)
+- [桌面端视觉打磨（两批共六轮自检）](2026-10-09-desktop-visual-polish.md)
+- [Claude Code 交互会话（stream-json 双向协议）设计](2026-10-20-cc-interactive-session-design.md)
 
-现有计划暂时保留在 `docs/plans/` 根目录，避免为了归档制造大规模文件移动。后续当计划数量继续增长时，再引入：
+### desktop 接入前的 daemon 边界
 
-```text
-docs/plans/
-  active/
-  completed/
-  tech-debt-tracker.md
-```
+当前实现和验收证据见 [daemon 状态](../AGENTDECKD_STATUS.md)。
 
-引入归档目录时，需要同步更新 `AGENTS.md`、`docs/index.md` 和 `scripts/verify-agent-docs.sh`。
+- [ADR：Codex app-server 连接方式与生命周期](2026-08-17-codex-app-server-lifecycle-adr.md)
+- [agentdeckd 最小稳定边界设计](2026-08-17-agentdeckd-minimum-stable-boundary-design.md)

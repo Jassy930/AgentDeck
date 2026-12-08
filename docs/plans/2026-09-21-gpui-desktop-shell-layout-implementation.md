@@ -1,5 +1,7 @@
 # GPUI 桌面外壳布局实施
 
+状态：active
+
 日期：2026-09-21
 
 ## Goal
@@ -7,7 +9,7 @@
 把 GPUI 桌面端从"单按钮最小壳"推进到与 Codex Desktop 一致的外壳布局骨架，为后续
 纵向切片准备稳定的挂载点。本切片只做布局与形态切换，不接入任何真实数据。
 
-对齐参照是 `2026-07-01-codex-desktop-chrome-sync.md` 记录的 Codex Desktop 视觉范式：
+对齐参照是 `completed/2026-07-01-codex-desktop-chrome-sync.md` 记录的 Codex Desktop 视觉范式：
 透明标题栏 + 全高左侧栏；空态居中大标题、圆角 composer、接入卡片；会话态 thread
 header + 底部悬浮 composer。该文档描述的是已移除的 AppKit 实现，本切片只复用它定义
 的视觉范式，不复用其代码。

@@ -1,5 +1,7 @@
 # Claude Code 交互会话（stream-json 双向协议）设计
 
+状态：active
+
 ## 背景
 
 AgentDeck 目前只能只读浏览历史。要支持"发送消息交互"，并以 Claude Code 为主体，daemon

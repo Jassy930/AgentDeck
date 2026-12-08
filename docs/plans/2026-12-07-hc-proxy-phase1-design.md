@@ -1,6 +1,8 @@
 # C′ 第一阶段：AgentDeck 会话加入 hc 网络（设计与验收）
 
-日期：2026-12-07。背景与方案取舍见 `2026-12-07-herdr-core-backend-evaluation.md` 第 7.5 节“第一阶段”与 7.7 节的设计修订；hc 安装另见 `2026-12-07-herdr-core-install-survey.md`。
+状态：active
+
+日期：2026-12-07。背景与方案取舍见 `2026-12-07-herdr-core-backend-evaluation.md` 第 7.5 节“第一阶段”与 7.7 节的设计修订；hc 安装另见 `completed/2026-12-07-herdr-core-install-survey.md`。
 
 ## 背景与目标
 

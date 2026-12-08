@@ -1,5 +1,7 @@
 # macOS 本地网络权限为何在 AgentDeck 更新后失效
 
+状态：active
+
 **建议本地开发沿用现有 Apple Development 签名，公开 Release 改用同一团队的 Developer ID Application 签名并公证。** 开发入口已在 2026-10-23 修正。公开发行包仍有身份变化。本机 0.1.6 和 0.1.7 的 bundle ID 相同，但新版不满足旧版的签名要求，用户给旧版的局域网授权无法可靠沿用。[Issue #56](https://github.com/Jassy930/AgentDeck/issues/56) · [开发脚本修复 b41f3e1](https://github.com/Jassy930/AgentDeck/commit/b41f3e19e054b8f7dd829766fa931d15aff89e94)
 
 ## 谁获得授权

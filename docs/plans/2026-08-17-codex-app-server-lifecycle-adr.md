@@ -1,7 +1,9 @@
 # ADR：Codex app-server 连接方式与生命周期
 
+状态：active
+
 - 日期：2026-08-17
-- 状态：已接受；生命周期、streaming、持久 CLI 与生产记录已接通；M0 验收状态见 docs/AGENTDECKD_STATUS.md
+- 决策：已接受；生命周期、streaming、持久 CLI 与生产记录已接通；M0 验收状态见 docs/AGENTDECKD_STATUS.md
 
 ## 决策摘要
 

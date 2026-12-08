@@ -575,7 +575,7 @@ fn clip(text: &str) -> String {
 
 // ── daemon 侧 IO：hc 发现、代理终端、本地 IPC ───────────────────────────────
 
-/// C′ 依赖的最低 core 版本与协议代际（`docs/plans/2026-12-07-herdr-core-install-survey.md`
+/// C′ 依赖的最低 core 版本与协议代际（`docs/plans/completed/2026-12-07-herdr-core-install-survey.md`
 /// “最低版本依据”）。
 const MIN_CORE: semver::Version = semver::Version::new(0, 1, 23);
 const GENERATION: u64 = 1;

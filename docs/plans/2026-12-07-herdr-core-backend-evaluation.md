@@ -1,5 +1,7 @@
 # 评估：AgentDeck 后端从 agentdeckd 切到 herdr-core（hc）
 
+状态：active
+
 - 日期：2026-12-07
 - 评估对象：herdr-core `hc 0.1.23`（`~/.local/share/herdr-core/current`），AgentDeck `master` 9812ec9（协议 v9，workspace 0.1.6）
 - 性质：只读评估，分两轮。没有改代码，也没有跑真实 vendor 会话：按 `AGENTS.md`，真实 Codex/CC 会话需要用户另行授权。

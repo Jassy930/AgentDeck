@@ -1,5 +1,7 @@
 # 只读 demo：在 AgentDeck 里看 Herdr 终端（设计）
 
+状态：active
+
 日期：2026-12-07。背景见 `2026-12-07-herdr-core-backend-evaluation.md` 第 7 节（方案 D 的最小只读切片）。
 
 ## 目标与非目标
