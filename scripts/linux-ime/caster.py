@@ -6,7 +6,9 @@ import sys
 
 from gi.repository import Gio, GLib
 
-out = sys.argv[1]
+snapshot = sys.argv[1] == "--snapshot"
+out = sys.argv[2] if snapshot else sys.argv[1]
+snapshot_status = 1
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
 
@@ -26,8 +28,17 @@ loop = GLib.MainLoop()
 
 def on_stream_added(_conn, _sender, _path, _iface, _signal, params, _data):
     node = params.unpack()[0]
-    procs.append(subprocess.Popen([
-        "gst-launch-1.0", "-q", "pipewiresrc", f"path={node}", "always-copy=true",
+    source = ["gst-launch-1.0", "-q", "pipewiresrc", f"path={node}", "always-copy=true"]
+    if snapshot:
+        global snapshot_status
+        try:
+            snapshot_status = subprocess.run(source + [
+                "num-buffers=1", "!", "videoconvert", "!", "pngenc", "!", "filesink", f"location={out}",
+            ], timeout=10).returncode
+        finally:
+            loop.quit()
+        return
+    procs.append(subprocess.Popen(source + [
         "!", "videorate", "!", "video/x-raw,framerate=1/1", "!", "videoconvert",
         "!", "pngenc", "!", "multifilesink", f"location={out}/f%04d.png",
     ]))
@@ -46,3 +57,5 @@ GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_term)
 call(SC, session, SC + ".Session", "Start")
 print("casting", connector, flush=True)
 loop.run()
+if snapshot:
+    sys.exit(snapshot_status)

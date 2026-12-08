@@ -37,14 +37,14 @@ Ubuntu 发行包进度在 issue #53。
 `scripts/linux-e2e/` 在 Linux 主机上起一个隔离、常驻的图形会话，再逐步点击、输入、截图。
 和输入法回归一样，私有 dbus、独立 HOME 与 XDG 目录、独立 display，不触碰真实桌面会话。
 
-- **X11**：Xvfb 加 `gnome-shell --x11`。这是真正的 GNOME 窗口管理器，带服务端装饰；设 `NO_WM=1` 时只起裸 Xvfb。
+- **X11**：Xvfb 加 `gnome-shell --x11`。脚本等待本次 Xvfb 回报 `:97` 就绪后再启动 GNOME 和应用。显示号被占用时启动失败，原会话继续运行。设 `NO_WM=1` 时只起裸 Xvfb。
 - **Wayland**：无头 gnome-shell。截图走 ScreenCast；输入走 RemoteDesktop，由常驻的 `input.py` 从 FIFO 读命令。
 
 ```bash
-# 在 dt 的仓库副本里；VENDOR_HOME 默认 $HOME，会把真实的 .claude / .claude.json / .codex 链接进隔离 HOME
+# 在 dt 的仓库副本里，只启动并截图。空 VENDOR_HOME 让测试 HOME 与真实模型历史隔离。
 cargo build -p agentdeck-desktop -p agentdeckd
-scripts/linux-e2e/session.sh x11 start
-scripts/linux-e2e/step.sh x11 s1 click:1134,535 type:hello key:Return sleep:20   # 截图 /tmp/agentdeck-e2e-x11/s1.png
+VENDOR_HOME= NO_INPUT=1 scripts/linux-e2e/session.sh x11 start
+scripts/linux-e2e/step.sh x11 s1   # 截图 /tmp/agentdeck-e2e-x11/s1.png
 scripts/linux-e2e/session.sh x11 stop
 ```
 
@@ -76,7 +76,7 @@ scripts/linux-e2e/session.sh x11 stop
 
 - **CC 会清理旧会话记录**：链接真实 `~/.claude` 后，`claude` 启动时会按 `cleanupPeriodDays`（默认 30 天）删除过期的会话记录（`~/.claude/.last-cleanup` 记录时间）。2026-10-30 这一轮就删掉了 dt 上 30 天以前的 3 条 CC 记录（最早的是 6 月）。要保留旧记录，先在 `~/.claude/settings.json` 里调大 `cleanupPeriodDays`，或者不链接 vendor 状态（`VENDOR_HOME=`）。
 - **Wayland 指针**：RemoteDesktop 在没有关联 ScreenCast 流时只能发相对位移（`NotifyPointerMotionRelative`）。不能先把指针顶到左上角，那里是 GNOME 热角，会打开概览，所以 `input.py` 先顶到右下角再移回目标位置。
-- **gnome-shell 起来后停在概览**：`session.sh` 会先发一次 Escape。
+- **gnome-shell 起来后停在概览**：交互模式启动时会发一次 Escape。`NO_INPUT=1` 跳过该按键和 Wayland 输入驱动，两种后端都可以单独截图。
 - **结束进程**：远程执行 `pkill -f <模式>` 时，模式会匹配到执行这条命令的 shell 自身，导致 ssh 连接被杀。`session.sh stop` 改为按进程组结束。
 
 ## 中文输入法崩溃（X11 + ibus / fcitx4，已修复）

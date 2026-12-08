@@ -45,6 +45,11 @@ sleep 3
 # 截图是验收证据：拿不到就以非零退出，不能只凭应用存活报成功。
 if [ "$MODE" = x11 ]; then
   import -window root "$OUT/$NAME.png" || { echo "截图失败"; exit 1; }
+elif [ -f "$OUT/wayland-bus" ]; then
+  # 静止窗口不会持续产生新帧；向本次会话订阅新流，取合成器当前画面。
+  HERE=$(cd "$(dirname "$0")" && pwd)
+  DBUS_SESSION_BUS_ADDRESS="$(cat "$OUT/wayland-bus")" XDG_RUNTIME_DIR="$OUT/run" HOME="$OUT/home" \
+    timeout 15 /usr/bin/python3 "$HERE/../linux-ime/caster.py" --snapshot "$OUT/$NAME.png" || exit 1
 else
   for _ in $(seq 50); do
     frame=$(find "$OUT/shots" -name 'f*.png' -newer "$marker" | sort | tail -1)
