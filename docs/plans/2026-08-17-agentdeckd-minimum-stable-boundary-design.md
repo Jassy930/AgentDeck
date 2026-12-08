@@ -376,8 +376,8 @@ cleanup failure 不能伪装成可恢复状态：
   diagnosticRef；写失败时省略引用并回退 stderr。
 - 随后 daemon 退出；不能继续服务另一个 session。
 
-完成、取消和 close 的竞态由单一 owner 串行决定：先进入 FinishingTurn/Stopping 的
-命令确定结果，后到信号不得改写 terminal，也不得造成第二个 terminal。
+完成、取消和 close 由同一 owner 串行处理。已收到官方终态后，即使 interrupt 回包拒绝取消，
+也按该终态结算一次。关闭请求决定 nextState=closing，清理完成后再发 SessionClosed。
 
 ## 不支持的 app-server request
 
@@ -459,8 +459,8 @@ M0 通过以下不变量定义“完整”，而不是以文件或 trait 已存�
 | app-server 在 SessionClose 前 EOF / 退出 | in-flight turn 为 failed | SessionClosed(failed)；child 已 wait |
 | `turn/completed` 报 completed / failed / interrupted | succeeded / failed / canceled | 健康 child 回 Ready，nextState=ready |
 | `turn/completed` 报 inProgress | TurnFinished(failed) | fatal protocol failure；nextState=closing，随后 SessionClosed(failed) |
-| TurnCancel | TurnFinished(canceled, nextState=ready) | interrupt 成功后先清理并回 Ready，再发 terminal |
-| SessionClose during turn | 先 TurnFinished(canceled, nextState=closing) | 清理成功后 SessionClosed(closed) |
+| TurnCancel | TurnFinished(nextState=ready)，按官方终态给出 outcome | 收到 interrupted 时为 canceled，清理本轮后回 Ready |
+| SessionClose during turn | 先 TurnFinished(nextState=closing)，按官方终态给出 outcome | 清理成功后 SessionClosed(closed) |
 | child/pump cleanup 无法确认 | in-flight turn 为 failed、nextState=closing | Poisoned；SessionClosed(failed) 后 daemon 退出 |
 | stdout 写失败或 daemon stdin EOF | 客户端可能收不到 terminal | 停止 intake，仍必须尝试回收 child 后退出 |
 

@@ -404,7 +404,6 @@ struct TurnContext {
 struct VendorTerminal {
     vendor_id: String,
     status: String,
-    duration_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -1286,14 +1285,9 @@ impl RunningOwner {
                 .await,
             );
         };
-        let duration_ms = turn
-            .get("durationMs")
-            .and_then(Value::as_i64)
-            .and_then(|value| u64::try_from(value).ok());
         let terminal = VendorTerminal {
             vendor_id: vendor_id.to_string(),
             status: status.to_string(),
-            duration_ms,
         };
         if matches!(
             self.pending.as_ref().map(|pending| pending.kind),
@@ -1476,13 +1470,9 @@ impl RunningOwner {
         }
 
         let closing = turn.close_requested;
-        let elapsed_ms = terminal.duration_ms.unwrap_or_else(|| {
-            u64::try_from(turn.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-        });
+        let elapsed_ms = u64::try_from(turn.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (outcome, error) = if let Some(error) = turn.failure_override.clone() {
             (TurnOutcome::Failed, Some(error))
-        } else if closing || turn.cancel_requested {
-            (TurnOutcome::Canceled, None)
         } else {
             match terminal.status.as_str() {
                 "completed" => (TurnOutcome::Succeeded, None),
@@ -2866,7 +2856,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_uses_terminal_that_precedes_a_rejected_interrupt_response() {
+    async fn rejected_interrupt_preserves_completed_turn() {
+        assert_rejected_interrupt("completed", TurnOutcome::Succeeded, None).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_interrupt_preserves_failed_turn() {
+        assert_rejected_interrupt("failed", TurnOutcome::Failed, Some(86_400_000)).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_interrupt_preserves_interrupted_turn() {
+        assert_rejected_interrupt("interrupted", TurnOutcome::Canceled, Some(0)).await;
+    }
+
+    async fn assert_rejected_interrupt(
+        status: &'static str,
+        expected: TurnOutcome,
+        vendor_duration_ms: Option<u64>,
+    ) {
         let (connection, mut server_input, mut server_output, cleaned) = test_connection(None);
         let factory = Arc::new(TestFactory::new(connection));
         let (events_tx, mut events_rx) = mpsc::channel(32);
@@ -2896,14 +2904,13 @@ mod tests {
             let interrupt = read_json(&mut server_input).await;
             assert_eq!(interrupt["id"], 4);
             assert_eq!(interrupt["method"], "turn/interrupt");
+            let mut turn = json!({"id": "vendor-cancel-race", "status": status});
+            if let Some(ms) = vendor_duration_ms {
+                turn["durationMs"] = json!(ms);
+            }
             write_json(
                 &mut server_output,
-                json!({
-                    "method": "turn/completed",
-                    "params": {
-                        "turn": {"id": "vendor-cancel-race", "status": "interrupted"}
-                    }
-                }),
+                json!({"method": "turn/completed", "params": {"turn": turn}}),
             )
             .await;
             write_json(
@@ -2935,6 +2942,7 @@ mod tests {
             let mut rest = Vec::new();
             server_input.read_to_end(&mut rest).await.unwrap();
         });
+        let before_accept = Instant::now();
         let run = tokio::spawn(owner.run());
 
         assert!(matches!(
@@ -2951,6 +2959,10 @@ mod tests {
                 if turn_id == TurnId("turn-cancel-race".into())
         ));
 
+        let after_accept = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let min_elapsed_ms = after_accept.elapsed().as_millis();
+
         let (reply_tx, reply_rx) = oneshot::channel();
         commands_tx
             .send(SessionCommand::CancelTurn {
@@ -2960,15 +2972,33 @@ mod tests {
             .await
             .unwrap();
         command_reply(reply_rx).await;
-        assert!(matches!(
-            next_event(&mut events_rx).await,
-            ServerEvent::TurnFinished {
-                turn_id,
-                outcome: TurnOutcome::Canceled,
-                next_state: TurnNextState::Ready,
-                ..
-            } if turn_id == TurnId("turn-cancel-race".into())
-        ));
+        let ServerEvent::TurnFinished {
+            turn_id,
+            outcome,
+            next_state,
+            summary: Some(summary),
+            error,
+            ..
+        } = next_event(&mut events_rx).await
+        else {
+            panic!("expected turn terminal with elapsed time");
+        };
+        assert_eq!(turn_id.0, "turn-cancel-race");
+        assert_eq!(outcome, expected);
+        assert_eq!(next_state, TurnNextState::Ready);
+        let max_elapsed_ms = before_accept.elapsed().as_millis();
+        assert!(
+            (min_elapsed_ms..=max_elapsed_ms).contains(&u128::from(summary.elapsed_ms)),
+            "elapsed {} ms outside daemon interval {min_elapsed_ms}..={max_elapsed_ms}",
+            summary.elapsed_ms
+        );
+        if expected == TurnOutcome::Failed {
+            let error = error.expect("failed terminal needs an error");
+            assert_eq!(error.code, "codex-turn-failed");
+            assert_diagnostic_ref(&error);
+        } else {
+            assert!(error.is_none());
+        }
         assert!(
             events_rx.try_recv().is_err(),
             "cancel race emitted a duplicate terminal"
@@ -3140,7 +3170,7 @@ mod tests {
                 json!({
                     "method": "turn/completed",
                     "params": {
-                        "turn": {"id": "vendor-close-race", "status": "interrupted"}
+                        "turn": {"id": "vendor-close-race", "status": "completed"}
                     }
                 }),
             )
@@ -3182,7 +3212,7 @@ mod tests {
             next_event(&mut events_rx).await,
             ServerEvent::TurnFinished {
                 turn_id,
-                outcome: TurnOutcome::Canceled,
+                outcome: TurnOutcome::Succeeded,
                 next_state: TurnNextState::Closing,
                 ..
             } if turn_id == TurnId("turn-close-race".into())
@@ -4015,7 +4045,6 @@ mod tests {
                 .finish_vendor_turn(VendorTerminal {
                     vendor_id: "vendor-failed".into(),
                     status: "failed".into(),
-                    duration_ms: Some(1),
                 })
                 .await
                 .is_none()
@@ -4055,7 +4084,6 @@ mod tests {
             .finish_vendor_turn(VendorTerminal {
                 vendor_id: "vendor-invalid".into(),
                 status: "inProgress".into(),
-                duration_ms: None,
             })
             .await
             .expect("inProgress terminal must be fatal");
