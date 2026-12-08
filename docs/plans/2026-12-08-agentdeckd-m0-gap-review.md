@@ -1,6 +1,6 @@
 # agentdeckd M0 剩余缺口评估
 
-2026-12-08 核对本地 master `70fa30e`（AgentDeck 0.1.7，IPC v11）。**建议先修 #4 的轮次终态和 #6 的记录串写，再用 #5 已有用例复验当前固定版 Codex，最后收口 #10。** #8、#9 按独立 backlog 排期。六条 issue 在评估时均为 open。下表按原票验收条件判断，工时按一人实现和验证估算，另行授权、登录和环境准备的等待时间另计。
+2026-12-08 核对本地 master `70fa30e`（AgentDeck 0.1.7，IPC v11）。**建议先修 #4 的轮次终态和 #6 的记录串写，再用 #5 已有用例复验当前固定版 Codex，最后收口 #10。** #8、#9 按独立 backlog 排期。六条 issue 在评估时均为 open。下表按原票验收条件判断，工时按一人实现和验证估算，另行授权、登录和环境准备的等待时间另计。 #4、#6 合入后的实跑结果见[真实复验](#真实复验)。
 
 | Issue | 判断 | 剩余交付 | 估算 |
 | --- | --- | --- | --- |
@@ -59,4 +59,39 @@ Codex 三种修改在原票创建时就直接返回各自的 `codex-*-not-suppor
 
 **建议验收**　#4、#6 可分别实施，#5 在两项合并后的同一提交执行，#10 最后记录该提交的默认 CI、固定版本真实四轮、唯一 record/footer、可定位的失败引用与能力声明。按原票正式收口还需维护者为 #3/#4/#5/#6/#7 链接证据并确认子项关闭。#8、#9 在 M0 外单独交付。
 
-本次在 macOS 用当前 checkout 的 CLI/daemon 做了上述替身探针。完整离线门禁通过，CLI selfcheck 报 v11、两个 adapter，协议 schema 与快照一致。真实供应方结果均取自链接中的既有记录。
+以上为 `70fa30e` 的评估结果。该次 macOS 替身探针和完整离线门禁通过，CLI selfcheck 报 v11、两个 adapter，协议 schema 与快照一致。
+
+## 真实复验
+
+2026-12-08，#5 在 macOS 27.0（arm64）使用固定版 `codex-cli 0.155.0-alpha.16` 首次通过，耗时 113.72 秒。实跑提交 `0edc721fb933f69ac46db974eda50eb37627eb7e` 基于本地 master `00f6a47`，包含 #4（`4fd8d32`）和 #6（`b664ac9`）。本次在共用的四轮断言中增加了整份记录的计数，要求恰好一个 header 和一个 footer。[四轮断言](../../agentdeck-cli/tests/support/live.rs)
+
+归档分支随后 rebase 到已包含 #9 的本地 master `41fc638`。该基线仅复验离线门禁。
+
+**运行环境。** 同一 checkout 以 `--locked` 构建 CLI 和 daemon，使用共享 Cargo target 的原生 arm64 构建产物。测试调用的 CLI 为 `/Users/jassy/Documents/glm/AgentDeck/target/aarch64-apple-darwin/debug/agentdeck`。daemon 绑定到同次构建的独立副本。本机默认 Codex 为 `0.174.0`，本次通过绝对路径选用官方固定版。Codex 沿用本机配置与登录，没有额外的 `-c` 覆盖。会话使用 `never/read-only/medium`，`persistApproval=false`，MCP 覆盖列表为空。[官方二进制来源](https://github.com/openai/codex/releases/tag/rust-v0.155.0-alpha.16)
+
+```bash
+CARGO_TARGET_DIR=/Users/jassy/Documents/glm/AgentDeck/target \
+CARGO_BUILD_TARGET=aarch64-apple-darwin \
+TMPDIR=/tmp/ad-m0-PG6pXk/live1 \
+AGENTDECK_DAEMON_BIN=/tmp/ad-m0-PG6pXk/bin/agentdeckd \
+AGENTDECK_CODEX_BIN=/tmp/ad-m0-PG6pXk/bin/codex-aarch64-apple-darwin \
+AGENTDECK_E2E=1 cargo test --locked -p agentdeck-cli --test e2e_codex \
+  e2e_codex_live_four_turn_lifecycle -- --nocapture
+```
+
+四轮在同一 CLI 连接中运行，共用 sessionId `cli-live-m0`、app-server PID `7119` 和 threadId `01a254c9-f396-73a1-a807-e96ec5c7bd66`。实测 `SessionCapabilities.features` 只有 `streamingMessages`。第三轮在首个流式快照后发出 Ping 和 TurnCancel，收到了成功的 Ping 回复和该轮唯一终态。第四轮在原 thread 上继续。
+
+| 轮次 | assistant streaming 快照 | TurnFinished.outcome | nextState | daemon elapsedMs |
+| --- | ---: | --- | --- | ---: |
+| turn-1 | 18 | succeeded | ready | 44846 |
+| turn-2 | 25 | succeeded | ready | 54586 |
+| turn-3 | 5 | canceled | ready | 3822 |
+| turn-4 | 29 | succeeded | ready | 8349 |
+
+独立数据目录为 `/tmp/ad-m0-PG6pXk/live1/agentdeck-codex-live-e2e-6696-1796718849627477000-0`。测试输出保存在同机 `/tmp/ad-m0-PG6pXk/live1.log`。
+
+- **记录。** `runs/cli-live-m0.jsonl` 是唯一记录，共 98 行。首行是唯一的 `runHeader`，其后 96 个事件与 CLI 收到的 IPC 事件逐项同序。最后一个事件是唯一的 `SessionClosed(closed)`，末行是唯一的 `runFooter`。
+- **诊断。** `diagnostic.log` 的 32 行全部解析成功，均为 info，其中 30 行关联本会话。日志只有一次 spawn 和一次 cleanup。用同一 CLI 执行 `diagnostics report --ref cli-live-m0:29`，唯一命中 `codex_cleanup_completed`，其中 `childWaited`、`processGroupGone`、`stderrPumpJoined` 均为 true。用例也确认 PID 和进程组均已消失。下一条 `cli-live-m0:30` 记录会话关闭。
+- **失败引用。** 四轮场景覆盖真实成功和取消。离线 owner 竞态用例验证供应方已失败且 interrupt 被拒时仍返回 `codex-turn-failed`，并用返回的引用查到同一错误码。实际 CLI/daemon 配合替身还验证了写入 20 条后续错误后，`diagnostics report --ref` 仍唯一命中原来的 `turn-not-active`。[owner 用例](../../agentdeckd/src/codex/session.rs) · [CLI 引用读回](../../agentdeck-cli/tests/session_live.rs)
+
+**#10 收口状态。** 本地 Codex M0 技术验收已完成。实跑提交通过默认离线门禁、CLI selfcheck（v11、两个 adapter）、协议快照比对、Rust 格式、桌面主题校验和 Swift 测试。9 项 `cli_live_` 替身集成测试通过。真实 failed 模型轮与 Codex 桌面发送仍待单独验收。2026-12-08 核对 GitHub，#3、#7 已关闭，#4、#5、#6 和 #10 仍为 open。正式关闭 #10 还需为子项链接证据并关闭余下三项，以及同提交的 GitHub 默认质量检查通过。[跟踪票及关闭条件](https://github.com/Jassy930/AgentDeck/issues/10) · [daemon 当前状态](../AGENTDECKD_STATUS.md#当前验收边界)

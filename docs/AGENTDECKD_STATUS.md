@@ -21,8 +21,7 @@
 - 2026-09-24 历史读取验收使用 `codex-cli 0.155.0-alpha.16`，该版本至今仍是 live session 的固定版本。
   当时的 AgentDeck IPC 为 v5，历史成功回复可携带 warnings。列表包含全部 provider，正文经稳定的
   `thread/turns/list` 按页读取完整条目，不启用 `experimentalApi`。本版本真实 CLI
-  list/read、桌面正文与 50 → 100 条加载更多已验收，证据见只读历史实施记录；
-  lifecycle E2E 尚未重跑。
+  list/read、桌面正文与 50 → 100 条加载更多已验收，证据见只读历史实施记录。
 - 当前 Codex 接入：`agentdeckd` 直接启动 `codex app-server` 子进程；不使用 managed
   daemon/proxy。session-scoped owner 已接通累计消息、持久 CLI 和生产运行记录；
   真实 vendor 证据必须与离线结果单独记录。
@@ -65,14 +64,14 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 | daemon runtime | JSONL stdin/stdout 与单 writer | 较完整 | 能解析 `ClientCommand`，统一串行写出 streaming event 与 admin reply；坏 JSON 会返回结构化错误。 | `agentdeckd/src/runtime/hub.rs` |
 | daemon runtime | lifecycle 有序且不阻塞 admin | 较完整 | stdin loop 只把 SessionStart/TurnStart/TurnCancel/SessionClose 入一个有序 worker，防止生命周期命令互相越过；admin 与 history 留在独立路径，因此慢 handshake/control 期间 Ping 仍可响应，history 有总 timeout。stdin EOF 会先 drain 已读 lifecycle 命令，再关闭并等待 retained session；stdout 写失败则立即停止 intake、丢弃尚未执行的 lifecycle 命令、关闭/回收已 retained session，并由 daemon 返回原始 I/O error。 | `agentdeckd/src/runtime/hub.rs` |
 | daemon runtime | adapter 注册与 typed router | 较完整 | Codex、Claude Code 通过同一 `Agent` trait 注册，按 `AgentKind` 和 `sessionId` 路由；两家实现互不依赖。 | `agentdeckd/src/agent.rs`、`agentdeckd/src/runtime/router.rs` |
-| daemon runtime | session 生命周期与并发约束 | 部分 | sessionId/turnId 由调用方生成；同一 Codex owner 复用 child/thread，并拒绝并发或重复 turn。SessionClosed 在 child wait、进程组消失、pump join 和路由清理后发出；cleanup 失败 poison 并退出。Codex 真实四轮在临时配置覆盖环境通过，同 PID/threadId 与单次 spawn 已读回。Claude Code 自 2026-10-20 起也是 session-scoped owner：一个常驻 stream-json 子进程跑多轮，拒绝并发 turn；owner 保存启动 PGID，即使主进程已 wait 也回收同组工具进程并确认组消失，无法确认时返回 `cc-cleanup-failed`，不报告成功清理。 | `agentdeckd/src/codex/session.rs`、`agentdeckd/src/claude_code/session.rs`、`agentdeck-cli/tests/support/live.rs` |
-| daemon runtime | turn cancel / session close | 部分 | Codex TurnCancel 使用官方 interrupt，健康会话回 Ready；SessionClose 才回收 child。session live 暴露完整控制命令，run/continue 保留自动 close/wait；真实四轮已证明第三轮取消后第四轮成功，最终 child/进程组消失。证据限定于下述覆盖环境。Claude Code TurnCancel 走 stream-json `interrupt` control request，结果映射为 canceled/ready，2026-10-20 真实验证通过。 | `agentdeckd/src/codex/session.rs`、`agentdeck-cli/src/commands.rs` |
+| daemon runtime | session 生命周期与并发约束 | 部分 | sessionId/turnId 由调用方生成；同一 Codex owner 复用 child/thread，并拒绝并发或重复 turn。SessionClosed 在 child wait、进程组消失、pump join 和路由清理后发出；cleanup 失败 poison 并退出。固定版 Codex 的真实四轮复用了同一 PID/threadId，诊断只记录一次 spawn。Claude Code 自 2026-10-20 起也是 session-scoped owner：一个常驻 stream-json 子进程跑多轮，拒绝并发 turn；owner 保存启动 PGID，即使主进程已 wait 也回收同组工具进程并确认组消失，无法确认时返回 `cc-cleanup-failed`，不报告成功清理。 | `agentdeckd/src/codex/session.rs`、`agentdeckd/src/claude_code/session.rs`、`agentdeck-cli/tests/support/live.rs` |
+| daemon runtime | turn cancel / session close | 部分 | Codex TurnCancel 使用官方 interrupt，健康会话回 Ready；SessionClose 才回收 child。session live 暴露完整控制命令，run/continue 保留自动 close/wait；真实四轮已证明第三轮取消后第四轮成功，最终 child/进程组消失。2026-12-08 已用固定版与本机配置复验。Claude Code TurnCancel 走 stream-json `interrupt` control request，结果映射为 canceled/ready，2026-10-20 真实验证通过。 | `agentdeckd/src/codex/session.rs`、`agentdeck-cli/src/commands.rs` |
 | admin | ping、协议版本/schema、agent list/capabilities | 较完整 | 已有 typed command 和 CLI 入口，回复由单 writer 输出。 | `agentdeckd/src/runtime/hub.rs`、`agentdeck-cli/src/` |
 | admin | CLI 安装／更新 | 部分 | IPC v7 新增 `AgentInstall`，与 `AgentUpdate` 共用执行器；各 adapter 提供官方原生安装脚本或 CLI 自更新命令，600 秒超时。下载失败会返回错误；stdin EOF 或 stdout 写失败会取消操作、终止进程组并等待回收。App 内置 Codex 返回 `agent-update-unsupported` 并引导通过对应 App 更新。离线 fake 覆盖安装／更新成功、失败、超时和断开清理；真实 CLI 安装、更新与登录尚未验收。桌面只向协议匹配的 daemon 发送写请求，不自动重试；安装完成后刷新版本和历史，登录仍由用户在官方 CLI 完成。 | `agentdeckd/src/runtime/hub.rs`、`agentdeckd/src/runtime/router.rs`、`agentdeck-desktop/src/daemon.rs` |
 | admin | selfcheck | 部分 | `agentdeckd --selfcheck` 验证数据目录、诊断和 record 写入；CLI selfcheck 验证 daemon IPC 与静态 adapter 注册。两者都不证明 vendor CLI 登录、握手、真实 turn 或历史来源健康。 | `agentdeckd/src/main.rs`、`agentdeckd/src/runtime/hub.rs` |
-| Codex | app-server 进程与 JSON-RPC | 部分 | locator 在共享 5 秒预算内先探测 macOS ChatGPT.app 自带 executable，再探测 PATH 与常见 CLI 位置。历史使用首个版本探测成功的候选，不匹配只 warning；live session 跳过不匹配候选，要求精确匹配。缺失候选跳过，其他探测失败立即返回。`AGENTDECK_CODEX_BIN` 显式绝对路径覆盖自动查找且不回退；probe 与 spawn 使用同一规范化路径。live 与 short-lived 路径均在 initialize response 后发送 `initialized`；live close 确认 direct child、进程组与 stderr pump 清理。0.145.0 的真实四轮证据保留，升级后的 lifecycle E2E 尚未重跑。 | `agentdeckd/src/codex/app_server.rs`、`agentdeckd/src/codex/session.rs`、`protocol/ClientNotification.json` |
-| Codex | 新 session | 部分 | `SessionStart` 先完成 initialize → initialized → thread/start 或 thread/resume，再发 `SessionStarted`、`SessionCapabilities`；可携 initial turn，且启动前校验 caller ID、cwd 和固定 M0 options。0.145.0 曾在临时配置覆盖环境验证新 thread、握手和 prompt，并确认默认配置启动失败时的 cleanup；升级后尚未重新验收。 | `agentdeckd/src/codex/adapter.rs`、`agentdeckd/src/codex/session.rs` |
-| Codex | resume 与 live 后续 turn | 部分 | resume 验证 threadId 和固定选项，并以 `excludeTurns=true` 省去未使用的历史轮次；session live 可在同一 daemon/owner/thread 上启动后续 turn。限定环境的真实四轮及 one-shot run/continue 均通过；run/continue 仍各自新建 daemon，该结果不证明原 session 全部启动配置恢复。 | `agentdeckd/src/codex/session.rs`、`agentdeck-cli/tests/e2e_codex.rs` |
+| Codex | app-server 进程与 JSON-RPC | 部分 | locator 在共享 5 秒预算内先探测 macOS ChatGPT.app 自带 executable，再探测 PATH 与常见 CLI 位置。历史使用首个版本探测成功的候选，不匹配只 warning；live session 跳过不匹配候选，要求精确匹配。缺失候选跳过，其他探测失败立即返回。`AGENTDECK_CODEX_BIN` 显式绝对路径覆盖自动查找且不回退；probe 与 spawn 使用同一规范化路径。live 与 short-lived 路径均在 initialize response 后发送 `initialized`；live close 确认 direct child、进程组与 stderr pump 清理。固定版 `0.155.0-alpha.16` 的真实四轮已通过。 | `agentdeckd/src/codex/app_server.rs`、`agentdeckd/src/codex/session.rs`、`protocol/ClientNotification.json` |
+| Codex | 新 session | 部分 | `SessionStart` 先完成 initialize → initialized → thread/start 或 thread/resume，再发 `SessionStarted`、`SessionCapabilities`；可携 initial turn，且启动前校验 caller ID、cwd 和固定 M0 options。固定版已在本机配置下完成真实握手、新建 thread 和首轮 prompt。0.145.0 的历史回执另覆盖 thread/start 失败后的清理。 | `agentdeckd/src/codex/adapter.rs`、`agentdeckd/src/codex/session.rs` |
+| Codex | resume 与 live 后续 turn | 部分 | resume 验证 threadId 和固定选项，并以 `excludeTurns=true` 省去未使用的历史轮次；session live 可在同一 daemon/owner/thread 上启动后续 turn。固定版已验证同一 live 会话内的后续轮次。one-shot run/continue 的真实回执来自 0.145.0，两条命令各自启动 daemon，完整启动配置恢复仍待验证。 | `agentdeckd/src/codex/session.rs`、`agentdeck-cli/tests/e2e_codex.rs` |
 | Codex | 固定 M0 options / capabilities | 部分 | 仅接受 never/read-only/medium、persistApproval=false、无 MCP；只声明 StreamingMessages。审批、工具展示和正式 coding session 默认配置不在 M0 范围。 | `agentdeckd/src/codex/adapter.rs`、`agentdeckd/src/codex/capabilities.rs` |
 | Codex | 消息、reasoning、plan、shell、diff、tool 翻译 | 部分 | 常见 completed item 与 `functionCallOutput` 能映射到中立类型，未知 item 有受限 raw 降级；若干 progress、usage 和 vendor panel 信息未进入主干。 | `agentdeckd/src/codex/translate.rs` |
 | Codex | 客户端可见累计 streaming | 较完整 | 每个非空 assistant delta 发累计快照，带官方 itemId、caller turnId 和 streaming/completed；最终文本不回退、completed 不重复，终态清空缓存。官方形状 fixture、实际 CLI fake 和限定环境的真实四轮链路均覆盖跨轮复用及顺序。 | `agentdeckd/src/codex/translate.rs`、`agentdeckd/src/codex/session.rs` |
@@ -102,13 +101,13 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 
 ## 当前验收边界
 
-- 2026-09-23 升级至 `codex-cli 0.155.0-alpha.16` 后尚未重跑真实 lifecycle E2E；
-  以下 M0 结果均限定于当时的 0.145.0 与配置覆盖环境，不证明新版本会话生命周期已验收。
+- 2026-12-08，#5 在 `0edc721`（含 #4、#6）使用固定版 `codex-cli 0.155.0-alpha.16` 和本机配置首次通过。四轮共用同一 PID/threadId，第三轮取消后第四轮成功。唯一 SessionClosed、子进程回收以及同一记录内唯一的 header/footer 均已核对。[真实复验](plans/2026-12-08-agentdeckd-m0-gap-review.md#真实复验)
+- **#10 本地 Codex M0 技术验收已完成。** 同提交通过本地默认离线门禁，失败诊断引用有替身回执，真实会话只声明 `streamingMessages`。GitHub 上 #3、#7 已关闭，正式关闭 #10 仍待 #4、#5、#6 链接证据并关闭，以及该提交的 `Offline CI / offline` 通过。
 - #4 的累计 streaming、#5 的持久连接用例及 #6 的生产记录/诊断已实现。#4 的取消竞态和耗时来源已由离线 owner 测试验证，覆盖供应方三种终态以及携带、缺省 durationMs 的情形。#6 的同目录重复 ID 拒绝、换 ID 重试及较早诊断引用已由实际 CLI/daemon 和 vendor 替身覆盖。#8 历史修改及 #9 CLI 控制独立于 Codex M0。
-- 真实四轮 M0 已在 Codex 0.145.0、当时 checkout 的 daemon、`AGENTDECK_E2E=1` 下通过（首版 58.39 秒，PR 修复后复验 50.40 秒）。临时 PATH launcher 使用 `-c features.context_management=false` 覆盖本机不兼容配置；全局配置未改，原生登录未复制。
-- 默认本机配置的 `features.context_management` 是 table，0.145.0 要求 bool：initialize 成功后 thread/start 失败，失败路径 cleanup 已确认。该结果不是 failed 模型 turn；覆盖环境的成功也不表示默认环境已修复。
-- 真实四轮为 succeeded/succeeded/canceled/succeeded，streaming 快照数为 29/30/2/28；PID `9186`、threadId `01a0c1d3-2841-75e1-93f7-fb678dd68b4a` 全程复用。唯一 SessionClosed(closed)、完整 record/footer、IPC 同序和进程组消失断言通过，diagnostics report 已生成。
-- 验收回执目录：`/tmp/agentdeck-m0-real-launcher-efmchgel/`；record 与 diagnostics：`/var/folders/zy/fn4lmxbx1cd5flcp81mk2xx80000gn/T/agentdeck-codex-live-e2e-9179-1789958234236367000/`。其余 7 项 Codex E2E 中，agent list、capabilities、Ping、selfcheck、one-shot run、continue 通过，history list 首轮在 30 秒总 deadline 超时。
+- 2026-09-21 的历史验收在 Codex 0.145.0、当时 checkout 的 daemon、`AGENTDECK_E2E=1` 下通过（首版 58.39 秒，PR 修复后复验 50.40 秒）。临时 PATH launcher 使用 `-c features.context_management=false` 覆盖本机不兼容配置；全局配置未改，原生登录未复制。
+- 当时本机配置的 `features.context_management` 是 table，0.145.0 要求 bool：initialize 成功后 thread/start 失败，失败路径 cleanup 已确认。该结果不是 failed 模型 turn；覆盖环境的成功也不表示默认环境已修复。
+- 0.145.0 的真实四轮为 succeeded/succeeded/canceled/succeeded，streaming 快照数为 29/30/2/28；PID `9186`、threadId `01a0c1d3-2841-75e1-93f7-fb678dd68b4a` 全程复用。唯一 SessionClosed(closed)、完整 record/footer、IPC 同序和进程组消失断言通过，diagnostics report 已生成。
+- 0.145.0 的验收回执目录：`/tmp/agentdeck-m0-real-launcher-efmchgel/`；record 与 diagnostics：`/var/folders/zy/fn4lmxbx1cd5flcp81mk2xx80000gn/T/agentdeck-codex-live-e2e-9179-1789958234236367000/`。其余 7 项 Codex E2E 中，agent list、capabilities、Ping、selfcheck、one-shot run、continue 通过，history list 首轮在 30 秒总 deadline 超时。
 - history list 同条件复验返回 500 条并通过（27.57 秒）；独立官方探测确认 500 条分五页，总耗时 25.64 秒，接近 28 秒工作截止时间。8 项均有单项通过回执，但首轮套件不是全绿，历史查询时延风险未修复；真实 failed turn 仍未验收。
 - Codex 交互审批、history 管理语义和远程能力仍在 M0 外。Claude Code lifecycle、partial streaming 和审批已于 2026-10-20 在 daemon 侧落地并接入桌面续聊，见 `plans/2026-10-20-cc-interactive-session-design.md`。
 - GPUI desktop 可新建会话并续聊侧栏已有会话；后端验证通过不等于桌面产品闭环完成。
