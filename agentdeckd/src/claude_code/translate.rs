@@ -100,7 +100,7 @@ pub struct PermissionRoute {
     pub input: Value,
     /// CC's `permission_suggestions`, applied as `updatedPermissions`
     /// when the client asks to persist an approval.
-    pub suggestions: Value,
+    pub suggestions: Vec<Value>,
 }
 
 /// Per-session CC translator. Owns the `tool_use_id → record` map used
@@ -768,9 +768,9 @@ impl ClaudeCodeTranslator {
         let input = request.get("input").cloned().unwrap_or(json!({}));
         let suggestions = request
             .get("permission_suggestions")
+            .and_then(Value::as_array)
             .cloned()
-            .filter(|s| s.is_array())
-            .unwrap_or(json!([]));
+            .unwrap_or_default();
         let target = input
             .get("command")
             .or_else(|| input.get("file_path"))
@@ -825,7 +825,7 @@ impl ClaudeCodeTranslator {
             vendor: ActionRequestVendor::ClaudeCode {
                 permission_mode_at_decision: self.permission_mode,
                 tool_name,
-                can_persist: suggestions.as_array().is_some_and(|s| !s.is_empty()),
+                can_persist: !suggestions.is_empty(),
             },
         };
         TranslateOutput {

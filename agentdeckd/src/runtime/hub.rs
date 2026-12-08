@@ -347,12 +347,10 @@ impl RuntimeHub {
                 }
                 let request_id = decision.request_id.clone();
                 let result = self.router.submit_decision(&session_id, decision).await;
-                // 交给 owner 之后（无论成败 owner 都已不再持有这条请求）才解除代理的 blocked。
-                if let Some(bridge) = &self.hc_bridge {
-                    bridge.decided(&session_id, &request_id);
-                }
                 if let Err(error) = result {
                     send_lifecycle_error(events_tx, retiring_sessions, session_id, error).await;
+                } else if let Some(bridge) = &self.hc_bridge {
+                    bridge.decided(&session_id, &request_id);
                 }
             }
             ClientCommand::AgentList => {

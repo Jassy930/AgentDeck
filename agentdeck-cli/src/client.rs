@@ -22,7 +22,9 @@
 //! field, which is surfaced immediately with its daemon error code.
 
 use crate::output::CliError;
-use crate::transport::{AsyncProcessTransport, ProcessTransport, SyncTransport, split_async};
+use crate::transport::{
+    AsyncProcessTransport, ProcessTransport, SyncTransport, daemon_command, split_async,
+};
 use agentdeck_protocol::{
     ActionDecision, AgentKind, ClientCommand, HistoryReply, HistoryRequest, InitialTurn,
     ProtocolError, ServerEvent, SessionCapabilities, SessionId, SessionStart, ThreadId, TurnId,
@@ -168,16 +170,12 @@ fn admin_round_trip_matching<T: SyncTransport>(
                 if got == expected_reply && request_matches {
                     if let Some(error_value) = v.get("error").filter(|value| !value.is_null()) {
                         let error = serde_json::from_value::<ProtocolError>(error_value.clone())
-                            .map_err(|source| CliError::Protocol {
-                                code: None,
-                                message: format!(
+                            .map_err(|source| {
+                                CliError::protocol(format!(
                                     "invalid error field in {expected_reply} reply: {source}"
-                                ),
+                                ))
                             })?;
-                        return Err(CliError::Protocol {
-                            code: Some(error.code),
-                            message: error.message,
-                        });
+                        return Err(CliError::Protocol(error));
                     }
                     return Ok(v);
                 }
@@ -188,10 +186,7 @@ fn admin_round_trip_matching<T: SyncTransport>(
                 // C5 fix: thread the daemon's structured `error.code`
                 // (e.g. `agent-not-registered`) through to the CLI
                 // envelope instead of collapsing it to "protocol".
-                return Err(CliError::Protocol {
-                    code: Some(error.code),
-                    message: error.message,
-                });
+                return Err(CliError::Protocol(error));
             }
             DaemonLine::Event(_) => continue,
             DaemonLine::Unknown => continue,
@@ -222,10 +217,7 @@ impl Client {
         if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             Ok(())
         } else {
-            Err(CliError::Protocol {
-                code: None,
-                message: "ping returned ok=false".into(),
-            })
+            Err(CliError::protocol("ping returned ok=false"))
         }
     }
 
@@ -234,10 +226,7 @@ impl Client {
         if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             Ok(v)
         } else {
-            Err(CliError::Session {
-                code: None,
-                message: "selfcheck returned ok=false".into(),
-            })
+            Err(CliError::session("session", "selfcheck returned ok=false"))
         }
     }
 
@@ -247,10 +236,9 @@ impl Client {
             &ClientCommand::ProtocolSchema,
             "protocolSchema",
         )?;
-        v.get("schema").cloned().ok_or_else(|| CliError::Protocol {
-            code: None,
-            message: "missing schema field".into(),
-        })
+        v.get("schema")
+            .cloned()
+            .ok_or_else(|| CliError::protocol("missing schema field"))
     }
 
     pub fn protocol_version(&mut self) -> Result<u32, CliError> {
@@ -262,10 +250,7 @@ impl Client {
         v.get("protocolVersion")
             .and_then(|x| x.as_u64())
             .map(|n| n as u32)
-            .ok_or_else(|| CliError::Protocol {
-                code: None,
-                message: "missing protocolVersion field".into(),
-            })
+            .ok_or_else(|| CliError::protocol("missing protocolVersion field"))
     }
 
     pub fn agent_list(&mut self) -> Result<Vec<String>, CliError> {
@@ -273,10 +258,7 @@ impl Client {
         let arr = v
             .get("agents")
             .and_then(|a| a.as_array())
-            .ok_or_else(|| CliError::Protocol {
-                code: None,
-                message: "missing agents array".into(),
-            })?;
+            .ok_or_else(|| CliError::protocol("missing agents array"))?;
         Ok(arr
             .iter()
             .filter_map(|x| x.as_str().map(|s| s.to_string()))
@@ -292,10 +274,7 @@ impl Client {
         let caps_val = v
             .get("capabilities")
             .cloned()
-            .ok_or_else(|| CliError::Protocol {
-                code: None,
-                message: "missing capabilities field".into(),
-            })?;
+            .ok_or_else(|| CliError::protocol("missing capabilities field"))?;
         serde_json::from_value::<SessionCapabilities>(caps_val).map_err(CliError::Json)
     }
 
@@ -305,23 +284,17 @@ impl Client {
             std::process::id(),
             self.next_history_request_id
         );
-        self.next_history_request_id =
-            self.next_history_request_id
-                .checked_add(1)
-                .ok_or_else(|| CliError::Protocol {
-                    code: None,
-                    message: "history request id exhausted".into(),
-                })?;
+        self.next_history_request_id = self
+            .next_history_request_id
+            .checked_add(1)
+            .ok_or_else(|| CliError::protocol("history request id exhausted"))?;
         let command = ClientCommand::History(req.with_request_id(request_id.clone()));
         let v =
             admin_round_trip_matching(&mut self.transport, &command, "history", Some(&request_id))?;
         let resp_val = v
             .get("response")
             .cloned()
-            .ok_or_else(|| CliError::Protocol {
-                code: None,
-                message: "missing response field in history reply".into(),
-            })?;
+            .ok_or_else(|| CliError::protocol("missing response field in history reply"))?;
         Ok(HistoryReply {
             response: serde_json::from_value(resp_val)?,
             warnings: serde_json::from_value(
@@ -351,9 +324,8 @@ pub async fn stream_session(
         ClientCommand::SessionStart(start) => Some(start.session_id.clone()),
         _ => None,
     };
-    let mut transport = AsyncProcessTransport::spawn(profile, data_dir)
-        .await
-        .map_err(|e| CliError::Transport(e.to_string()))?;
+    let mut transport =
+        AsyncProcessTransport::spawn_command(&mut daemon_command(profile, data_dir)?.into())?;
 
     let line = serde_json::to_string(&cmd)?;
     transport
@@ -809,12 +781,9 @@ mod tests {
         .unwrap_err();
 
         match err {
-            CliError::Protocol {
-                code,
-                message: actual,
-            } => {
-                assert_eq!(code.as_deref(), Some("history-all-sources-failed"));
-                assert_eq!(actual, message);
+            CliError::Protocol(error) => {
+                assert_eq!(error.code, "history-all-sources-failed");
+                assert_eq!(error.message, message);
             }
             other => panic!("expected CliError::Protocol, got {other:?}"),
         }
@@ -908,9 +877,9 @@ mod tests {
         let mut fake = FakeTransport::new(vec![raw]);
         let err = admin_round_trip(&mut fake, &ClientCommand::Ping, "ping").unwrap_err();
         match err {
-            CliError::Protocol { code, message } => {
-                assert_eq!(code.as_deref(), Some("cc-not-installed"));
-                assert_eq!(message, "no claude binary");
+            CliError::Protocol(error) => {
+                assert_eq!(error.code, "cc-not-installed");
+                assert_eq!(error.message, "no claude binary");
             }
             other => panic!("expected CliError::Protocol, got {other:?}"),
         }

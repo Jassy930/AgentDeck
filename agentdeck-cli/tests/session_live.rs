@@ -3,7 +3,10 @@
 // Native pipe/EOF/timeout coverage for Windows lives in src/transport.rs.
 #![cfg(unix)]
 
+#[path = "session_live/controls.rs"]
+mod controls;
 mod support;
+use support::live::jsonl;
 
 use agentdeck_protocol::{ClientCommand, SessionId, TurnId};
 use std::path::Path;
@@ -23,6 +26,8 @@ fn fixture_command(root: &Path, args: &[&str]) -> Command {
     let paths = std::iter::once(bin).chain(std::env::split_paths(&inherited_path));
     command
         .env("AGENTDECK_CODEX_BIN", &codex)
+        .env("HOME", root)
+        .env("AGENTDECK_HC_BRIDGE", "0")
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env(
             "AGENTDECK_FIXTURE_VERSION",
@@ -406,34 +411,84 @@ fn assert_record_failure_is_nonterminal(diagnostics_writable: bool) {
 }
 
 #[test]
-fn cli_live_invalid_input_still_reaps_the_session() {
+fn cli_live_disconnect_reaps_daemon_and_child_and_closes_record_once() {
     if !daemon_bound() {
         return;
     }
-    let root = temp_root("cli-live-invalid-input");
-    let mut cli = LiveCli::spawn(
-        fixture_command(&root, &["session", "live"]),
-        Duration::from_secs(20),
-    );
-    cli.send(session_start(&root));
-    loop {
-        let event = cli.next();
-        assert_ne!(
-            event["type"], "sessionClosed",
-            "session failed before turn: {event}"
-        );
-        if event["type"] == "turnFinished" {
-            break;
+    for (cause, exit_code) in [("eof", 0), ("invalid", 3), ("sigint", 130)] {
+        let root = temp_root(cause);
+        let pid_file = root.join("pids");
+        let mut command = fixture_command(&root, &["session", "live"]);
+        command
+            .env("AGENTDECK_FIXTURE_PID_FILE", &pid_file)
+            .env("AGENTDECK_FIXTURE_HOLD_TURN", "1");
+        if cause == "sigint" {
+            // Within the daemon's interrupt deadline, beyond the old CLI shutdown timeout.
+            command.env("AGENTDECK_FIXTURE_INTERRUPT_DELAY", "6");
         }
-    }
-    cli.send_raw("not json");
-    assert_eq!(cli.finish().code(), Some(3));
-    assert!(
-        cli.events
+        let mut cli = LiveCli::spawn(command, Duration::from_secs(15));
+        cli.send(session_start(&root));
+        let item = cli.next_event("agentItem");
+        assert_eq!(item["state"], "streaming");
+        let status = match cause {
+            "eof" => cli.finish(),
+            "invalid" => {
+                cli.send_raw("not json");
+                cli.wait_for_exit()
+            }
+            "sigint" => {
+                cli.interrupt_group();
+                cli.wait_for_exit()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(status.code(), Some(exit_code), "{cause}: {:?}", cli.events);
+        let pids = std::fs::read_to_string(pid_file).unwrap();
+        let (daemon, child) = pids.trim().split_once(' ').unwrap();
+        let child: i32 = child.parse().unwrap();
+        for pid in [daemon.parse().unwrap(), child, -child] {
+            assert_eq!(
+                unsafe { libc::kill(pid, 0) },
+                -1,
+                "{cause}: PID/group {pid} survived"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+
+        let records: Vec<_> = std::fs::read_dir(root.join("runs")).unwrap().collect();
+        assert_eq!(records.len(), 1);
+        let rows = jsonl(&records[0].as_ref().unwrap().path());
+        assert_eq!(rows.first().unwrap()["kind"], "runHeader");
+        assert_eq!(rows.last().unwrap()["kind"], "runFooter");
+        assert_eq!(
+            rows.iter().filter(|row| row["kind"] == "runFooter").count(),
+            1
+        );
+        let events: Vec<_> = rows
             .iter()
-            .any(|v| v["type"] == "sessionClosed" && v["outcome"] == "closed")
-    );
-    std::fs::remove_dir_all(root).unwrap();
+            .filter(|row| row.get("type").is_some())
+            .collect();
+        assert_eq!(
+            events,
+            cli.events
+                .iter()
+                .filter(|row| row.get("type").is_some())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row["type"] == "sessionClosed")
+                .count(),
+            1
+        );
+        assert_eq!(events.last().unwrap()["type"], "sessionClosed");
+        assert_eq!(events.last().unwrap()["outcome"], "closed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

@@ -80,8 +80,34 @@ impl LiveCli {
         event
     }
 
+    pub fn next_event(&mut self, kind: &str) -> Value {
+        loop {
+            let event = self.next();
+            if event["type"] == kind {
+                return event;
+            }
+            assert_ne!(event["type"], "error", "waiting for {kind}: {event}");
+            assert_ne!(
+                event["type"], "sessionClosed",
+                "waiting for {kind}: {event}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn interrupt_group(&self) {
+        assert_eq!(
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGINT) },
+            0
+        );
+    }
+
     pub fn finish(&mut self) -> ExitStatus {
         self.input.take();
+        self.wait_for_exit()
+    }
+
+    pub fn wait_for_exit(&mut self) -> ExitStatus {
         while let Ok(event) = self
             .output
             .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
@@ -266,7 +292,7 @@ pub fn four_turn_scenario(command: Command, root: &Path, timeout: Duration) {
     verify_evidence(root, &cli.events);
 }
 
-fn jsonl(path: &Path) -> Vec<Value> {
+pub fn jsonl(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap()
         .lines()

@@ -253,6 +253,7 @@ Codex 当前 M0 固定 `approvalPolicy=never` 且不声明 `Approval`，不提�
 | `cc-process-exited` | 常驻 `claude` 子进程意外退出或关闭 stdout | message 附带退出状态和 stderr 尾部；按其复现，必要时重开会话 |
 | `cc-stdin-write-failed` | 向 `claude` stdin 写 user 行或 control 消息失败 | 子进程大概率已退出，见随后的 `cc-process-exited` |
 | `cc-cleanup-failed` | 无法确认 direct child 已 wait、Unix 进程组已消失或 stderr pump 已停止 | daemon 会 poison；检查残留 `claude` 与工具进程 |
+| `cc-decision-persist-not-supported` | 请求的 `canPersist=false`，客户端却提交了 `persist=true` | 用原 `requestId` 和 `persist=false` 重新提交一次性决定 |
 | `cc-decision-no-route` | ActionDecision 的 requestId 没有对应的待决 `can_use_tool` | 该请求已被决定、被 CC 撤回（`control_cancel_request`），或所在 turn 已结束 |
 | `cc-permission-mode-rejected` | CC 拒绝 `set_permission_mode`（会话不中断，模式保持不变） | 按 message 处理；旧 daemon 启动的会话没带 `--allow-dangerously-skip-permissions`，切到 bypass 会被拒，重开会话即可 |
 | `cc-vendor-control-not-supported` | 收到不支持的 ClaudeCodeVendorControl variant | 检查 client 与 daemon 协议版本是否匹配（v4）；升级 client 到最新版 |

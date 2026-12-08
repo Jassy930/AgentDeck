@@ -6,61 +6,69 @@
 //!   3  protocol error
 //!   4  transport error
 //!   5  selfcheck / session failure
-//!
-//! C5 fix (v0.2 final review): the daemon attaches a structured
-//! `error.code` to every `ServerEvent::Error` (e.g. `cc-not-installed`,
-//! `agent-not-registered`, `session-not-found`). Previously the CLI
-//! mapped every session-level failure to the literal string `"session"`,
-//! losing the daemon's diagnostic code. `Session` and `Protocol` now
-//! carry an optional `code: Option<String>` that, when present,
-//! replaces the default discriminator in `error_envelope`. `exit_code`
-//! is still derived from the variant kind so the contract `0/2/3/4/5`
-//! is preserved.
+//!   130  session live interrupted by SIGINT
+
+use agentdeck_protocol::ProtocolError;
 
 #[derive(Debug)]
 pub enum CliError {
     Usage(String),
-    Protocol {
-        code: Option<String>,
-        message: String,
-    },
+    Protocol(ProtocolError),
     Transport(String),
-    Session {
-        code: Option<String>,
-        message: String,
-    },
+    Session(ProtocolError),
     Json(serde_json::Error),
     NoResponse,
+    #[cfg(unix)]
+    Interrupted,
 }
 
 impl CliError {
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::Protocol(ProtocolError {
+            code: "protocol".into(),
+            message: message.into(),
+            diagnostic_ref: None,
+        })
+    }
+
+    pub fn session(code: &str, message: impl Into<String>) -> Self {
+        Self::Session(ProtocolError {
+            code: code.into(),
+            message: message.into(),
+            diagnostic_ref: None,
+        })
+    }
+
     pub fn exit_code(&self) -> i32 {
         match self {
-            CliError::Usage(_) => 2,
-            CliError::Protocol { .. } | CliError::Json(_) | CliError::NoResponse => 3,
-            CliError::Transport(_) => 4,
-            CliError::Session { .. } => 5,
+            Self::Usage(_) => 2,
+            Self::Protocol(_) | Self::Json(_) | Self::NoResponse => 3,
+            Self::Transport(_) => 4,
+            Self::Session(_) => 5,
+            #[cfg(unix)]
+            Self::Interrupted => 130,
         }
     }
-    /// Default discriminator when the daemon did not supply a more
-    /// specific `error.code`. Preserved for tests that assert on the
-    /// "outer" category string.
-    pub fn code_str(&self) -> &'static str {
+
+    fn code_str(&self) -> &str {
         match self {
-            CliError::Usage(_) => "usage",
-            CliError::Protocol { .. } | CliError::Json(_) | CliError::NoResponse => "protocol",
-            CliError::Transport(_) => "transport",
-            CliError::Session { .. } => "session",
+            Self::Usage(_) => "usage",
+            Self::Protocol(err) | Self::Session(err) => &err.code,
+            Self::Json(_) | Self::NoResponse => "protocol",
+            Self::Transport(_) => "transport",
+            #[cfg(unix)]
+            Self::Interrupted => "interrupted",
         }
     }
+
     pub fn message(&self) -> String {
         match self {
-            CliError::Usage(m) | CliError::Transport(m) => m.clone(),
-            CliError::Protocol { message, .. } | CliError::Session { message, .. } => {
-                message.clone()
-            }
-            CliError::Json(e) => format!("JSON error: {e}"),
-            CliError::NoResponse => "daemon closed without response".to_string(),
+            Self::Usage(m) | Self::Transport(m) => m.clone(),
+            Self::Protocol(err) | Self::Session(err) => err.message.clone(),
+            Self::Json(e) => format!("JSON error: {e}"),
+            Self::NoResponse => "daemon closed without response".to_string(),
+            #[cfg(unix)]
+            Self::Interrupted => "session live interrupted by SIGINT".into(),
         }
     }
 }
@@ -86,13 +94,13 @@ pub fn render(value: &serde_json::Value, pretty: bool) -> String {
 }
 
 pub fn error_envelope(err: &CliError) -> serde_json::Value {
-    let code = match err {
-        CliError::Protocol { code: Some(c), .. } | CliError::Session { code: Some(c), .. } => {
-            c.clone()
-        }
-        _ => err.code_str().to_string(),
-    };
-    serde_json::json!({ "error": { "code": code, "message": err.message() } })
+    let mut error = serde_json::json!({ "code": err.code_str(), "message": err.message() });
+    if let CliError::Protocol(detail) | CliError::Session(detail) = err
+        && let Some(reference) = &detail.diagnostic_ref
+    {
+        error["diagnosticRef"] = reference.clone().into();
+    }
+    serde_json::json!({ "error": error })
 }
 
 #[cfg(test)]
@@ -102,32 +110,15 @@ mod tests {
     #[test]
     fn exit_codes_match_contract() {
         assert_eq!(CliError::Usage("x".into()).exit_code(), 2);
-        assert_eq!(
-            CliError::Protocol {
-                code: None,
-                message: "x".into()
-            }
-            .exit_code(),
-            3
-        );
+        assert_eq!(CliError::protocol("x").exit_code(), 3);
         assert_eq!(CliError::Transport("x".into()).exit_code(), 4);
-        assert_eq!(
-            CliError::Session {
-                code: None,
-                message: "x".into()
-            }
-            .exit_code(),
-            5
-        );
+        assert_eq!(CliError::session("session", "x").exit_code(), 5);
         assert_eq!(CliError::NoResponse.exit_code(), 3);
     }
 
     #[test]
     fn error_envelope_has_code_and_message() {
-        let v = error_envelope(&CliError::Protocol {
-            code: None,
-            message: "boom".into(),
-        });
+        let v = error_envelope(&CliError::protocol("boom"));
         assert_eq!(v["error"]["code"], "protocol");
         assert_eq!(v["error"]["message"], "boom");
     }
@@ -137,10 +128,7 @@ mod tests {
     /// instead of the literal `"session"` discriminator.
     #[test]
     fn error_envelope_propagates_daemon_code() {
-        let v = error_envelope(&CliError::Session {
-            code: Some("cc-not-installed".into()),
-            message: "no claude binary".into(),
-        });
+        let v = error_envelope(&CliError::session("cc-not-installed", "no claude binary"));
         assert_eq!(v["error"]["code"], "cc-not-installed");
         assert_eq!(v["error"]["message"], "no claude binary");
     }

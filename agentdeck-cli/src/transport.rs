@@ -203,14 +203,19 @@ pub struct ProcessTransport {
     stdin: ChildStdin,
 }
 
+pub fn daemon_command(profile: &str, data_dir: Option<&str>) -> std::io::Result<Command> {
+    let path = locate_daemon()?;
+    let mut cmd = Command::new(path);
+    cmd.env("AGENTDECK_PROFILE", profile);
+    if let Some(d) = data_dir {
+        cmd.env("AGENTDECK_DATA_DIR", d);
+    }
+    Ok(cmd)
+}
+
 impl ProcessTransport {
     pub fn spawn(profile: &str, data_dir: Option<&str>) -> std::io::Result<Self> {
-        let path = locate_daemon()?;
-        let mut cmd = Command::new(path);
-        cmd.env("AGENTDECK_PROFILE", profile);
-        if let Some(d) = data_dir {
-            cmd.env("AGENTDECK_DATA_DIR", d);
-        }
+        let cmd = daemon_command(profile, data_dir)?;
         Self::spawn_command(cmd)
     }
 
@@ -275,17 +280,7 @@ struct AsyncTransportInner {
 }
 
 impl AsyncProcessTransport {
-    pub async fn spawn(profile: &str, data_dir: Option<&str>) -> std::io::Result<Self> {
-        let path = locate_daemon()?;
-        let mut cmd = TokioCommand::new(path);
-        cmd.env("AGENTDECK_PROFILE", profile);
-        if let Some(d) = data_dir {
-            cmd.env("AGENTDECK_DATA_DIR", d);
-        }
-        Self::spawn_command(cmd)
-    }
-
-    fn spawn_command(mut cmd: TokioCommand) -> std::io::Result<Self> {
+    pub fn spawn_command(cmd: &mut TokioCommand) -> std::io::Result<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -377,8 +372,9 @@ impl AsyncTransportWriter {
     /// wait for the daemon to exit. `Drop` remains a kill-only fallback for a
     /// canceled runtime task; normal CLI terminals must use this path.
     pub async fn shutdown(self) -> std::io::Result<()> {
+        // Session owners may spend 10s draining an interrupted turn before reaping its process group.
         self.shutdown_with_timeouts(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(2),
         )
         .await
@@ -415,8 +411,17 @@ impl AsyncTransportWriter {
             }
         };
 
-        if let Some(reader_task) = self.reader_task.take() {
-            let _ = reader_task.await;
+        if let Some(mut reader_task) = self.reader_task.take()
+            && tokio::time::timeout(forced_timeout, &mut reader_task)
+                .await
+                .is_err()
+        {
+            reader_task.abort();
+            wait_result?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out draining agentdeckd output after shutdown",
+            ));
         }
         wait_result
     }

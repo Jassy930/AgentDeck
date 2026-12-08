@@ -8,6 +8,9 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 [ "$*" = 'app-server --listen stdio://' ] || exit 10
+if [ -n "${AGENTDECK_FIXTURE_PID_FILE:-}" ]; then
+  printf '%s %s\n' "$PPID" "$$" > "$AGENTDECK_FIXTURE_PID_FILE"
+fi
 turn=0
 initialized=false
 while IFS= read -r frame; do
@@ -34,12 +37,15 @@ while IFS= read -r frame; do
       turn=$((turn + 1))
       printf '{"id":%s,"result":{"turn":{"id":"vendor-%s"}}}\n' "$id" "$turn"
       printf '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"vendor-%s","itemId":"message-%s","delta":"Hello"}}\n' "$turn" "$turn"
-      if [ "$turn" != 3 ]; then
+      if [ "$turn" != 3 ] && [ "${AGENTDECK_FIXTURE_HOLD_TURN:-}" != 1 ]; then
         printf '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"vendor-%s","itemId":"message-%s","delta":" world"}}\n' "$turn" "$turn"
         printf '{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"vendor-%s","item":{"id":"message-%s","type":"agentMessage","text":"Hello world"}}}\n' "$turn" "$turn"
         printf '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"vendor-%s","status":"completed"}}}\n' "$turn"
       fi ;;
     *'"method":"turn/interrupt"'*)
+      if [ -n "${AGENTDECK_FIXTURE_INTERRUPT_DELAY:-}" ]; then
+        sleep "$AGENTDECK_FIXTURE_INTERRUPT_DELAY"
+      fi
       printf '{"id":%s,"result":{}}\n' "$id"
       printf '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"vendor-%s","status":"interrupted"}}}\n' "$turn" ;;
     *) exit 12 ;;

@@ -34,10 +34,7 @@ pub fn handle_selfcheck(c: &mut Client, pretty: bool) -> Result<(), CliError> {
     if ok {
         Ok(())
     } else {
-        Err(CliError::Session {
-            code: None,
-            message: "selfcheck failed".into(),
-        })
+        Err(CliError::session("session", "selfcheck failed"))
     }
 }
 
@@ -103,7 +100,15 @@ pub async fn handle_session_live(
 ) -> Result<(), CliError> {
     use std::io::{BufRead, Write};
 
-    let transport = transport::AsyncProcessTransport::spawn(profile, data_dir).await?;
+    let mut command = tokio::process::Command::from(transport::daemon_command(profile, data_dir)?);
+    #[cfg(unix)]
+    let mut interrupt = {
+        use tokio::signal::unix::{SignalKind, signal};
+        // Terminal SIGINT must reach the CLI while the daemon can still finish its run record.
+        command.process_group(0);
+        signal(SignalKind::interrupt())?
+    };
+    let transport = transport::AsyncProcessTransport::spawn_command(&mut command)?;
     let (mut writer, mut output) = transport::split_async(transport);
     let (input_tx, mut input) = tokio::sync::mpsc::channel(32);
     // A dedicated stdin thread does not keep the Tokio runtime alive if the
@@ -133,15 +138,14 @@ pub async fn handle_session_live(
                     failure = Some(protocol_error_or_default(error.as_ref(), "session-failed"));
                 }
                 ServerEvent::Error { error, .. } if error.code != "record_write_failed" => {
-                    failure = Some(protocol_error_or_default(Some(&error), "session-error"));
+                    failure = Some(CliError::Session(error));
                 }
                 _ => {}
             }
         } else if value.get("reply").is_none() {
-            return Err(CliError::Protocol {
-                code: None,
-                message: "invalid daemon response in live session".into(),
-            });
+            return Err(CliError::protocol(
+                "invalid daemon response in live session",
+            ));
         }
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout, "{}", render(&value, pretty))?;
@@ -149,31 +153,31 @@ pub async fn handle_session_live(
         Ok(())
     };
     let mut output_failed = false;
-    let result = loop {
-        tokio::select! {
-            line = input.recv() => {
-                let Some(line) = line else { break Ok(()); };
-                let command = line.map_err(CliError::from).and_then(|line| {
-                    serde_json::from_str::<ClientCommand>(&line).map_err(CliError::from)
-                });
-                match command {
-                    Ok(command) => {
-                        if let Err(error) = writer.send_line(&serde_json::to_string(&command)?).await {
-                            break Err(error.into());
-                        }
-                    }
-                    Err(error) => break Err(error),
+    let forward = async {
+        loop {
+            tokio::select! {
+                line = input.recv() => {
+                    let Some(line) = line else { break Ok(()); };
+                    let command: ClientCommand = serde_json::from_str(&line?)?;
+                    writer.send_line(&serde_json::to_string(&command)?).await?;
                 }
-            }
-            line = output.recv() => {
-                let Some(line) = line else { break Err(CliError::NoResponse); };
-                if let Err(error) = emit(line) {
-                    output_failed = true;
-                    break Err(error);
+                line = output.recv() => {
+                    let Some(line) = line else { break Err(CliError::NoResponse); };
+                    if let Err(error) = emit(line) {
+                        output_failed = true;
+                        break Err(error);
+                    }
                 }
             }
         }
     };
+    #[cfg(unix)]
+    let result = tokio::select! {
+        _ = interrupt.recv() => Err(CliError::Interrupted),
+        result = forward => result,
+    };
+    #[cfg(not(unix))]
+    let result = forward.await;
     drop(input);
     let drain = async {
         let mut failure = None;
@@ -186,8 +190,8 @@ pub async fn handle_session_live(
         failure.map_or(Ok(()), Err)
     };
     let (shutdown, drained) = tokio::join!(writer.shutdown(), drain);
-    result?;
     shutdown?;
+    result?;
     drained?;
     match failure {
         Some(error) => Err(error),
@@ -254,18 +258,15 @@ async fn drain_events(
                 // (e.g. `cc-not-installed`) so callers / tests can
                 // discriminate failure modes without scraping the
                 // message string.
-                return Err(CliError::Session {
-                    code: Some(error.code.clone()),
-                    message: error.message.clone(),
-                });
+                return Err(CliError::Session(error.clone()));
             }
             _ => {}
         }
     }
-    Err(CliError::Session {
-        code: Some("daemon-eof-before-terminal".into()),
-        message: "daemon event stream closed before a turn terminal".into(),
-    })
+    Err(CliError::session(
+        "daemon-eof-before-terminal",
+        "daemon event stream closed before a turn terminal",
+    ))
 }
 
 fn turn_terminal_error(outcome: TurnOutcome, error: Option<&ProtocolError>) -> CliError {
@@ -279,14 +280,8 @@ fn turn_terminal_error(outcome: TurnOutcome, error: Option<&ProtocolError>) -> C
 
 fn protocol_error_or_default(error: Option<&ProtocolError>, default_code: &str) -> CliError {
     match error {
-        Some(error) => CliError::Session {
-            code: Some(error.code.clone()),
-            message: error.message.clone(),
-        },
-        None => CliError::Session {
-            code: Some(default_code.into()),
-            message: default_code.replace('-', " "),
-        },
+        Some(error) => CliError::Session(error.clone()),
+        None => CliError::session(default_code, default_code.replace('-', " ")),
     }
 }
 
@@ -535,9 +530,9 @@ mod tests {
             .await
             .expect_err("EOF before terminal must fail");
         match error {
-            CliError::Session { code, message } => {
-                assert_eq!(code.as_deref(), Some("daemon-eof-before-terminal"));
-                assert!(message.contains("before a turn terminal"));
+            CliError::Session(error) => {
+                assert_eq!(error.code, "daemon-eof-before-terminal");
+                assert!(error.message.contains("before a turn terminal"));
             }
             other => panic!("expected structured session error, got {other:?}"),
         }

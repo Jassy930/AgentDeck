@@ -418,7 +418,10 @@ Codex E2E 在显式门控后使用 daemon 的候选定位，不因 PATH 中没�
 **断言策略：** E2E 测试只断言响应的契约形态（消息 kind、必要字段存在、退出码等），不断言 agent 返回的具体文本内容，以避免测试因模型输出变化而 flaky。
 
 **持久 CLI 门禁：** `session live` 读取 typed ClientCommand JSONL，并持有一个 daemon。
-`session_live` integration 用 fake Codex 驱动真实 CLI/daemon 子进程，验证四轮、Ping、取消恢复、EOF、坏输入清理，以及记录 open/append/close 失败不阻断会话。
+`session_live` 用替身 Codex 和 Claude Code 驱动实际 CLI 与 daemon，覆盖四轮、Ping、取消恢复、
+按请求 ID 审批与重试、持久权限回写、权限模式事件和控制错误码。Unix 进程测试在轮次进行中
+触发 EOF、坏输入和前台进程组 SIGINT，核对 daemon 与子进程已退出、记录恰有一个关闭事件和一个 footer。
+另验 CLI 最终诊断引用与 daemon 一致，以及记录 open/append/close 失败时会话仍可继续。
 离线脚本会先构建当前 daemon 并以绝对路径绑定这些用例。
 
 真实生命周期只运行显式门控的用例：

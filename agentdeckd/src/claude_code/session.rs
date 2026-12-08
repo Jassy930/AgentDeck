@@ -314,22 +314,32 @@ impl Owner {
     }
 
     async fn answer_permission(&mut self, decision: ActionDecision) -> Result<(), ProtocolError> {
-        let Some(route) = self.pending.remove(&decision.request_id) else {
+        let Some(route) = self.pending.get(&decision.request_id) else {
             return Err(error(
                 "cc-decision-no-route",
                 format!("no pending permission for request {}", decision.request_id),
             ));
         };
+        if decision.persist && route.suggestions.is_empty() {
+            return Err(error(
+                "cc-decision-persist-not-supported",
+                format!(
+                    "request {} has no permission suggestions; retry with persist=false",
+                    decision.request_id
+                ),
+            ));
+        }
         let response = match decision.decision {
             ActionDecisionKind::Approve => {
-                let mut input = route.input;
+                let mut allow = json!({"behavior": "allow", "updatedInput": route.input});
                 // AskUserQuestion reads the user's picks from updatedInput.answers.
-                if let (Some(answers), Some(object)) = (decision.answers, input.as_object_mut()) {
+                if let (Some(answers), Some(object)) =
+                    (decision.answers, allow["updatedInput"].as_object_mut())
+                {
                     object.insert("answers".into(), json!(answers));
                 }
-                let mut allow = json!({"behavior": "allow", "updatedInput": input});
-                if decision.persist && route.suggestions.as_array().is_some_and(|s| !s.is_empty()) {
-                    allow["updatedPermissions"] = route.suggestions;
+                if decision.persist {
+                    allow["updatedPermissions"] = json!(route.suggestions);
                 }
                 allow
             }
@@ -349,7 +359,9 @@ impl Owner {
                 "response": response,
             },
         }))
-        .await
+        .await?;
+        self.pending.remove(&decision.request_id);
+        Ok(())
     }
 
     async fn handle_line(&mut self, line: &str) {
