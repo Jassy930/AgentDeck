@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "agentdeck-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "agentdeck-protocol",
  "clap",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "agentdeck-desktop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "agentdeck-protocol",
  "async-channel 2.5.0",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agentdeck-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agentdeckd"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "agentdeck-protocol",
  "async-trait",
