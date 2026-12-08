@@ -309,6 +309,13 @@ fn verify_evidence(root: &Path, events: &[Value]) {
     let record = jsonl(&records[0]);
     assert_eq!(record.first().unwrap()["kind"], "runHeader");
     assert_eq!(record.last().unwrap()["kind"], "runFooter");
+    for kind in ["runHeader", "runFooter"] {
+        assert_eq!(
+            record.iter().filter(|line| line["kind"] == kind).count(),
+            1,
+            "expected exactly one {kind} in the run record"
+        );
+    }
     let recorded: Vec<_> = record.iter().filter(|v| v.get("type").is_some()).collect();
     let emitted: Vec<_> = events.iter().filter(|v| v.get("type").is_some()).collect();
     assert_eq!(
