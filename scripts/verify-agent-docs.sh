@@ -58,7 +58,8 @@ check_plans() {
   done < <(find "$root" -name '*.md' -type f ! -path "$root/README.md")
 
   sources=$(awk '
-    /^## / { sources = ($0 == "## 当前事实源") }
+    # BSD awk 的字符串等号遵循 locale 排序规则。用整行正则匹配标题原文。
+    /^## / { sources = ($0 ~ /^## 当前事实源$/) }
     sources && /^- / { sub(/^- \[[^]]+\]\(/, ""); sub(/\)$/, ""); print }
   ' "$root/README.md")
   [[ -n "$sources" ]] || fail "$root/README.md: 当前事实源列表为空"
