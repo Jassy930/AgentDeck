@@ -4130,7 +4130,7 @@ impl Render for Shell {
                 .child(format!("{fps} fps · {interval:.1} ms"))
         });
 
-        h_flex()
+        let content = h_flex()
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|shell, _: &NewSession, _, cx| shell.show_empty(cx)))
             .on_drag_move(cx.listener(
@@ -4146,7 +4146,20 @@ impl Render for Shell {
             .text_color(cx.theme().foreground)
             .child(sidebar::render(self, selected, cx))
             .child(main)
-            .children(fps)
+            .children(fps);
+
+        #[cfg(target_os = "linux")]
+        if matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        ) && !window.is_fullscreen()
+        {
+            return v_flex()
+                .size_full()
+                .child(gpui_component::TitleBar::new().child("AgentDeck"))
+                .child(content.flex_1().min_h_0());
+        }
+        content
     }
 }
 

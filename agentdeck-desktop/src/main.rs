@@ -57,6 +57,10 @@ impl AssetSource for Assets {
             FOLDER_ICON => include_bytes!("../../assets/icons/folder.svg"),
             SEARCH_ICON => include_bytes!("../../assets/icons/search.svg"),
             NEW_SESSION_ICON => include_bytes!("../../assets/icons/square-pen.svg"),
+            "icons/window-minimize.svg" => include_bytes!("../../assets/icons/window-minimize.svg"),
+            "icons/window-maximize.svg" => include_bytes!("../../assets/icons/window-maximize.svg"),
+            "icons/window-restore.svg" => include_bytes!("../../assets/icons/window-restore.svg"),
+            "icons/window-close.svg" => include_bytes!("../../assets/icons/window-close.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
@@ -81,6 +85,12 @@ const SELFCHECK_REPORT: &str = r#"{"status":"ok","surface":"desktop","ui":"gpui"
 fn open_main_window(cx: &mut App, show: bool) {
     cx.open_window(
         WindowOptions {
+            #[cfg(target_os = "linux")]
+            app_id: Some("agentdeck".into()),
+            // GNOME 不提供 xdg-decoration，GPUI 会一直保留应用请求的装饰模式。
+            #[cfg(target_os = "linux")]
+            window_decorations: (cx.compositor_name() == "Wayland")
+                .then_some(gpui::WindowDecorations::Client),
             show,
             focus: show,
             titlebar: Some(TitlebarOptions {

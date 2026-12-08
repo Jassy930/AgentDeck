@@ -30,7 +30,7 @@ Ubuntu 发行包进度在 issue #53。
 - **`--selfcheck`**：Linux 上 gpui 的启动回调先于事件循环执行，回调里直接 `cx.quit()` 会被丢弃，所以退出改为放在前台任务里执行。在无显示的环境下用 `xvfb-run -a` 配合 lavapipe 运行。
 - **窗口装饰**：
   - X11 上 gpui 请求服务端装饰，标题栏和关闭按钮由窗口管理器绘制。
-  - GNOME Wayland 不支持服务端装饰，gpui 会退回客户端装饰，而桌面端目前没有绘制，所以窗口没有标题栏和控制按钮。这种情况下只能用 Super+拖动移动窗口，用 Alt+F4 或 Ctrl+Q 关闭。待定。
+  - 在 GNOME Wayland 等采用客户端装饰的环境中，AgentDeck 绘制可拖动的标题栏和最小化、最大化／还原、关闭按钮；进入全屏时隐藏标题栏。Linux 窗口使用与桌面入口一致的应用 ID `agentdeck`。
 
 ## 完整流程验收（dt）
 
@@ -69,7 +69,7 @@ scripts/linux-e2e/session.sh x11 stop
 
 - **Codex 用户消息重复显示**：Codex app-server 会把本轮输入回显成 `userMessage` 条目，而 live 轮次本来就用本地 prompt 渲染首条用户消息，结果每轮显示两遍。这个问题和平台无关，现已在 `live.rs` 中丢弃回显，并在 Wayland 续聊中确认只显示一次。
 - **Codex 回合失败**：dt 的 Codex 走一个只放行官方客户端的中转，AgentDeck 以 `clientInfo.name = "agentdeck"` 初始化 app-server，被它以 403 `This account only allows Codex official clients` 拒绝。这属于账号或中转策略，和 Linux 无关；失败提示「Codex reported a failed turn」能正常显示。
-- **Wayland 无窗口装饰**：见上文「窗口装饰」。
+- **Wayland 无窗口装饰**：当时的构建缺少客户端标题栏，当前实现见上文「窗口装饰」。
 - **Dock 图标**：GNOME Dock 里显示的是通用齿轮图标，因为没有安装 `.desktop` 文件，属于 #53 的打包范围。
 
 坑点：
