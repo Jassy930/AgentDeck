@@ -280,3 +280,19 @@ AgentDeck note: the text below, up to the matching closing tag, was not typed by
 **本次对桌面的全部自动化操作**（供复现时对照）：点主页“本机 Claude Code +”；点项目下拉；一次坐标换算错误的点击落在 AgentDeck 窗口外（点到了后面的 Herdr 窗口底部，Herdr 被带到前台，前后两张截图里 Herdr 显示的内容不同，有没有触发操作**未确认**）；点“输入路径…”；⌘A/⌘V 粘贴工作目录并回车；点输入框、⌘A/⌘V 粘贴首条 prompt；回车一次（没有发送，原因未核实）；点“发送”（发出去的首条消息末尾多了一个“用”字，来源未核实，可能是回车经过了输入法）；点“允许”两次（第一张卡、`hc read` 卡）；点输入框、⌘A/⌘V 粘贴“信任…”并点“发送”。共 3 次 ⌘A/⌘V，没有操作过权限下拉。
 
 清理：子 agent `t121` 已结束并从 `hc ls` 消失，代理 `t120` 已移除；临时目录 `/private/tmp/t11x-cprime` 已删除。CC 的会话记录保留在 `~/.claude/projects/-private-tmp-t11x-cprime-cc-work/`（CC 原生历史，没有删）。截图附在事项上（`hc get` blocked、来自 t121 probe-kid、来自 t11x 三张）。
+
+### 2026-12-08 复跑（`1b7fd89`，daemon 协议）
+
+**外部投递轮的 Bash 审批通过，父会话全程保持 `default`。** 子 CC 的回报也能带回终端地址和名称，但本机直接运行 `claude --print` 时，只收到无署名的外部消息。
+
+在 macOS arm64 从 master 历史中的 `1b7fd89addf6597d430416ff37fe7d5cab5d8428` 单独构建 `agentdeckd`，通过 stdin/stdout JSONL 驱动真实 Claude Code 2.1.336。hc 0.1.23 使用独立的本机 core。会话启动时 `/private/tmp/adcp.lCzzoC/work` 为空，随后才放入两个探针文件。全程无 GUI、键鼠模拟或 `hc keys`。
+
+| 验收项 | 实测结果 |
+| --- | --- |
+| CC 的 Bash 解析并发送 | `command -v hc` 返回 `/tmp/adcp.lCzzoC/tmp/agentdeck-hc-95755/bin/hc`，前两行是 `#!/bin/sh` 和 `# agentdeck-hc-launcher`。CC 执行 `hc send t1 Cprime-launcher-lCzzoC` 后，外部接收进程从 stdin 读到 `<hc from="t2">Cprime-launcher-lCzzoC</hc>`。 |
+| 子 CC 只读文件后回报 | 父 CC 的 Bash 用 `hc run` 启动子 CC。首次运行 `claude --print` 时，`t3` 的原生记录显示先 `Read` 再 `hc send t2`，随机值正确到达，但 `UserMessage.origin` 只有 `{"kind":"external"}`。更新文件并以 `--resume` 恢复同一子会话后，由临时 `UserPromptSubmit` hook 向子进程所在终端上报 OSC 7501 工作状态。此时 `hc run` 返回子地址 `t5`、父地址 `t2`；子 CC 重新读取文件、发送纯文本。父会话在 `TurnStarted(hc-07dd6a86-5)` 后的下一条事件收到 `UserMessage`，正文为 `Cprime-child note-ce5d14b8b203`，`origin` 为 `{"kind":"agent","address":"t5","name":"cprime-kid"}`。信封由 hc 生成。 |
+| 外部等待取得对应轮结果 | 外部终端 `t1` 向空闲的 `t2` 执行 `hc send --if idle --wait`。命令退出 0，`started=true`，等待回执为 `ended=true, status=idle, turn=6`（发送前为 5）。`hc read t2` 显示来自 `t1 cprime-ext` 的算术题、答案 `M37=63` 和 `Succeeded`；同一答案见 IPC 轮 `hc-07dd6a86-2`。 |
+| 外部轮的 Bash 审批与权限 | `hc-07dd6a86-3` 收到来自 `t1` 的消息，CC 调用 `./probe-result.sh` 时发出 `ActionRequest`（`toolName=Bash`、`permissionModeAtDecision=default`）。待决时 `hc get t2` 显示 `blocked/permission`。回送 `approve, persist=false` 后，命令退出 0，CC 返回脚本实际输出 `approval-c4874fc4df6f`。父会话 9 个用户轮的 CC 原生记录均为 `default`，5 次审批均为单次允许，IPC 中权限模式变更事件为 0。 |
+| 关闭与回收 | 发出 `SessionClose` 后收到 `SessionClosed(outcome=closed)`，关闭 stdin 后 daemon 退出 0。daemon、父 CC 和 bridge 的 PID 均已消失；`hc get t2` 返回 `not_found`（退出码 3），私有目录连同 socket、启动脚本已删除。停止外部接收进程后，独立 core 的 `hc ls --all` 为空，随后停止该 core。 |
+
+父、子 CC 原生会话记录分别为 `bf82ceaf-c7f3-42d1-864b-01f9fd483552` 和 `a060cd27-977d-4b96-ac62-0233a79c82c8`，保存在 `~/.claude/projects/-private-tmp-adcp-lCzzoC-work/`。复跑时，子 CC 的 hook 若直接写 `/dev/tty`，会报 `Device not configured`，回报仍只有 `origin.kind=external`。本次带署名的记录使用了子终端启动时由 `tty` 取得的设备路径。
