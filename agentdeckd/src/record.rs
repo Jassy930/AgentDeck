@@ -19,9 +19,9 @@
 //! (sk-..., Bearer ..., AWS keys) from landing in a plaintext run log.
 
 use std::ffi::OsStr;
-use std::fs::{OpenOptions, create_dir_all};
+use std::fs::{File, OpenOptions, create_dir_all};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// AgentDeck's own data directory. Never the project tree (premise 5).
 #[cfg(not(test))]
@@ -210,22 +210,27 @@ fn is_secret_delimiter(c: char) -> bool {
 /// Append one redacted JSONL line to today's run log. Returns the reason on
 /// failure so the caller can surface a VISIBLE warning (E2) — never silent.
 pub fn try_append(run_id: &str, line: &str) -> Result<(), String> {
-    if std::path::Path::new(run_id).file_name() != Some(OsStr::new(run_id)) {
-        return Err("runId must be a single file name".into());
-    }
-    let dir = record_dir().ok_or_else(|| "user data directory unavailable".to_string())?;
-    create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let mut path = dir;
-    path.push(format!("{run_id}.jsonl"));
-    let mut f = OpenOptions::new()
+    let path = record_path(run_id)?;
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let safe = redact(line);
-    f.write_all(format!("{safe}\n").as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(())
+    write_line(&mut file, &path, line)
+}
+
+fn record_path(run_id: &str) -> Result<PathBuf, String> {
+    if Path::new(run_id).file_name() != Some(OsStr::new(run_id)) {
+        return Err("runId must be a single file name".into());
+    }
+    let dir = record_dir().ok_or_else(|| "user data directory unavailable".to_string())?;
+    create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    Ok(dir.join(format!("{run_id}.jsonl")))
+}
+
+fn write_line(file: &mut File, path: &Path, line: &str) -> Result<(), String> {
+    file.write_all(format!("{}\n", redact(line)).as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 // ── v2 RunRecord ────────────────────────────────────────────────────────────
@@ -245,32 +250,46 @@ pub struct RunRecord {
     agent_kind: AgentKind,
 }
 
+#[derive(Debug)]
+pub enum RunRecordOpenError {
+    AlreadyExists,
+    WriteFailed(String),
+}
+
 impl RunRecord {
     /// Open a new run record. Writes a header line immediately so the
     /// file always carries adapter identity (even if no AgentItem ever
-    /// arrives). Errors mirror `try_append` — visible to the caller, not
-    /// silent.
+    /// arrives). The version probe can invoke the vendor, so defer it until
+    /// this process owns the record.
     pub fn open(
         run_id: impl Into<String>,
         agent_kind: AgentKind,
-        agent_version: impl Into<String>,
+        agent_version: impl FnOnce() -> String,
         cwd: &std::path::Path,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RunRecordOpenError> {
+        use RunRecordOpenError::{AlreadyExists, WriteFailed};
         let run_id = run_id.into();
-        let agent_version = agent_version.into();
+        let path = record_path(&run_id).map_err(WriteFailed)?;
+        let mut file = File::create_new(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() {
+                AlreadyExists
+            } else {
+                WriteFailed(format!("open {}: {e}", path.display()))
+            }
+        })?;
         let header = serde_json::json!({
             "kind": "runHeader",
             "schemaVersion": 2,
             "runId": run_id,
             "agentKind": agent_kind.as_str(),
-            "agentVersion": agent_version,
+            "agentVersion": agent_version(),
             "cwd": cwd,
             "startedAtMs": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
         });
-        try_append(&run_id, &header.to_string())?;
+        write_line(&mut file, &path, &header.to_string()).map_err(WriteFailed)?;
         Ok(Self { run_id, agent_kind })
     }
 
@@ -492,7 +511,7 @@ mod tests {
         let rec = RunRecord::open(
             "run_test_123",
             AgentKind::Codex,
-            "codex-cli 0.x".to_string(),
+            || "codex-cli 0.x".to_string(),
             &cwd,
         )
         .expect("open run record");

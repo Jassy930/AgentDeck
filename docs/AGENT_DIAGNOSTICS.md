@@ -44,7 +44,13 @@ run record 位于上述目录的 `runs/*.jsonl`，diagnostic log 为 `diagnostic
 生产会话使用 `runId=sessionId`；Codex 与 Claude Code 的同一个 run record 都包含多轮事件、
 `SessionClosed` 和一个 footer；启动失败或
 legacy EOF/cancel 缺少终态时，writer 排空全部事件后补 footer，连接保持期间暂不关闭记录。`diagnosticRef` 为 `runId:eventSeq`，按这两个字段可在 `diagnostic.log`
-定位实际条目；report 默认只返回最近 20 条，较早引用需读取日志文件。
+定位实际条目。默认报告展示最近 20 条。把错误事件里的完整引用传给以下命令，可在同一数据目录的
+整份日志中查找。结果在 `matches` 数组中，旧日志若有重号会列出全部命中。
+
+```bash
+agentdeck --data-dir "$data_dir" diagnostics report --ref "$diagnostic_ref"
+```
+
 `codex_child_spawned` / `codex_turn_started` 的 detail JSON 包含 `childPid`，
 `codex_cleanup_completed` 包含 child wait 与进程组清理结果。自由文本 prompt、vendor
 frame 和 stderr 不写入生命周期诊断。
@@ -55,8 +61,10 @@ hc 代理（`runtime/hc_bridge.rs`）只写进程级诊断：`hc_bridge_unavaila
 `hc_bridge_rejected`（凭据不符或已绑定时的第二条连接）、`hc_bridge_detach`。消息内容不写日志。会话在 hc 里看不到时：
 确认机器页能找到 hc、`AGENTDECK_HC_BRIDGE` 不是 `0`，再查这几条；代理终端里的 `hc read <代理>` 能看到投递与本轮结束的摘要。
 
-记录 open/append/close 失败会发非 terminal `record_write_failed`，CLI 显示告警并继续
-等待真实 turn/session terminal；连续 append 失败仅首次告警，终态写入仍失败时再告警。
+daemon 在写 header 时独占创建 `runs/<sessionId>.jsonl`。同目录中已有该记录，即使上次会话已经关闭，
+启动也会返回 `session-already-exists` 并提示换 ID；该错误不写入旧记录或旧会话诊断，两个 adapter 均跳过版本探测和启动。
+普通磁盘错误导致记录 open/append/close 失败会发非 terminal `record_write_failed`，CLI 显示告警并继续
+等待真实 turn/session terminal；连续 append 失败仅首次告警，终态写入仍失败时再告警。若记录文件未能创建，后续进程无法据此判重，重试时仍须换新 ID。
 iOS fixture 消费方同样保留 warning 后的 streaming 和会话状态。诊断写入失败使用
 stderr fallback，省略 `diagnosticRef`，不返回无法定位的引用，也不改变会话结果。
 

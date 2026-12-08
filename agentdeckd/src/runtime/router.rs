@@ -2,9 +2,10 @@
 //! AgentKind, and holds per-session locks (K2: same sessionId cannot
 //! run concurrent turns; agentKind is immutable per session).
 
+use super::hc_bridge::HcBridge;
 use crate::agent::{AgentEventSender, AgentSessionHandle, DynAgent};
 use crate::diag::{self, DiagnosticEvent};
-use crate::record::RunRecord;
+use crate::record::{RunRecord, RunRecordOpenError};
 use agentdeck_protocol::{
     ActionDecision, AgentKind, HistoryReply, HistoryRequest, HistoryResponse, ImageAttachment,
     ProtocolError, SessionCapabilities, SessionId, SessionStart, ThreadId, TurnId,
@@ -250,6 +251,15 @@ impl AgentRouter {
         start: SessionStart,
         events: AgentEventSender,
     ) -> Result<AgentSessionHandle, ProtocolError> {
+        self.start_session_with_bridge(start, events, None).await
+    }
+
+    pub(super) async fn start_session_with_bridge(
+        &self,
+        start: SessionStart,
+        events: AgentEventSender,
+        bridge: Option<&HcBridge>,
+    ) -> Result<AgentSessionHandle, ProtocolError> {
         validate_session_start(&start)?;
         let session_id = start.session_id.clone();
         let agent_kind = start.agent_kind;
@@ -264,11 +274,7 @@ impl AgentRouter {
         {
             let mut sessions = self.sessions.lock().await;
             if sessions.contains_key(&session_id) {
-                return Err(ProtocolError {
-                    code: "session-already-exists".into(),
-                    message: format!("session {:?} is already registered", session_id),
-                    diagnostic_ref: None,
-                });
+                return Err(duplicate_session_error(&session_id));
             }
             sessions.insert(session_id.clone(), agent_kind);
         }
@@ -276,19 +282,30 @@ impl AgentRouter {
         match RunRecord::open(
             session_id.0.clone(),
             agent_kind,
-            agent.capabilities().agent_version,
+            || agent.capabilities().agent_version,
             &start.cwd,
         ) {
             Ok(record) => {
                 self.records.lock().await.insert(session_id.clone(), record);
             }
-            Err(reason) => {
+            Err(RunRecordOpenError::AlreadyExists) => {
+                self.unregister_session(&session_id).await;
+                return Err(duplicate_session_error(&session_id));
+            }
+            Err(RunRecordOpenError::WriteFailed(reason)) => {
                 let _ = events.send(record_warning(&session_id, reason)).await;
             }
         }
-        match agent.start_session(start, events.clone()).await {
+        let attached = match bridge {
+            Some(bridge) => bridge.attach(&start).await,
+            None => false,
+        };
+        match agent.start_session(start, events).await {
             Ok(handle) => Ok(handle),
             Err(error) => {
+                if let (Some(bridge), true) = (bridge, attached) {
+                    bridge.detach(&session_id);
+                }
                 self.unregister_session(&session_id).await;
                 // The writer must consume queued startup events and the hub's
                 // failure event before it closes this record during drain.
@@ -598,6 +615,19 @@ impl AgentRouter {
                 message: format!("session {:?} unknown to router", sid),
                 diagnostic_ref: None,
             })
+    }
+}
+
+pub(super) const SESSION_ALREADY_EXISTS: &str = "session-already-exists";
+
+pub(super) fn duplicate_session_error(session_id: &SessionId) -> ProtocolError {
+    ProtocolError {
+        code: SESSION_ALREADY_EXISTS.into(),
+        message: format!(
+            "sessionId {:?} is already used; choose a new sessionId",
+            session_id.0
+        ),
+        diagnostic_ref: None,
     }
 }
 

@@ -58,6 +58,132 @@ fn cli_live_reuses_child_streams_cancels_recovers_and_records() {
 }
 
 #[test]
+fn cli_live_duplicate_id_preserves_the_record_and_its_diagnostic_references() {
+    if !daemon_bound() {
+        return;
+    }
+    let root = temp_root("cli-live-duplicate");
+    let calls = root.join("vendor-calls");
+    let live = || {
+        let mut command = fixture_command(&root, &["session", "live"]);
+        command
+            .env("AGENTDECK_FIXTURE_INVOCATIONS", &calls)
+            .env("AGENTDECK_HC_BRIDGE", "0");
+        LiveCli::spawn(command, Duration::from_secs(20))
+    };
+    let finish_turn = |cli: &mut LiveCli| loop {
+        let event = cli.next();
+        match event["type"].as_str().unwrap() {
+            "turnFinished" => {
+                assert_eq!(event["outcome"], "succeeded");
+                break;
+            }
+            "error" | "sessionClosed" => panic!("unexpected event: {event}"),
+            _ => {}
+        }
+    };
+    let sid = "cli-live-m0";
+    let mut first = live();
+    first.send(session_start(&root));
+    finish_turn(&mut first);
+    let cancel = ClientCommand::TurnCancel {
+        session_id: SessionId(sid.into()),
+        turn_id: TurnId("turn-1".into()),
+    };
+    first.send(cancel.clone());
+    let error = first.next();
+    assert_eq!(error["error"]["code"], "turn-not-active");
+    let reference = error["error"]["diagnosticRef"].as_str().unwrap();
+    for _ in 0..20 {
+        first.send(cancel.clone());
+        assert_eq!(first.next()["error"]["code"], "turn-not-active");
+    }
+    assert_eq!(first.finish().code(), Some(5)); // The requested cancellations failed.
+    assert!(
+        first
+            .events
+            .iter()
+            .any(|e| e["type"] == "sessionClosed" && e["outcome"] == "closed")
+    );
+    let record_path = root.join(format!("runs/{sid}.jsonl"));
+    let original = std::fs::read_to_string(&record_path).unwrap();
+    let record: Vec<serde_json::Value> = original
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    for kind in ["runHeader", "runFooter"] {
+        assert_eq!(record.iter().filter(|row| row["kind"] == kind).count(), 1);
+    }
+    let original_calls = std::fs::read_to_string(&calls).unwrap();
+    assert!(original_calls.contains("app-server --listen stdio://"));
+
+    let run_diagnostics = || {
+        std::fs::read_to_string(root.join("diagnostic.log"))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+            .filter(|row| row["runId"] == sid)
+            .collect::<Vec<_>>()
+    };
+    let original_diagnostics = run_diagnostics();
+    // A fresh daemon must reject either adapter before even running its version probe.
+    std::fs::copy(root.join("bin/codex"), root.join("bin/claude")).unwrap();
+    let mut cc_start = serde_json::to_value(session_start(&root)).unwrap();
+    cc_start["agentKind"] = "claude_code".into();
+    cc_start["vendorOptions"] =
+        serde_json::json!({"agentKind":"claude_code","permissionMode":"default"});
+    for command in [
+        session_start(&root),
+        serde_json::from_value(cc_start).unwrap(),
+    ] {
+        let mut duplicate = live();
+        duplicate.send(command);
+        duplicate.send(cancel.clone());
+        assert_eq!(duplicate.finish().code(), Some(5));
+        assert_eq!(
+            duplicate
+                .events
+                .iter()
+                .filter(|e| e.get("type").is_some())
+                .count(),
+            1
+        );
+        let error = &duplicate.events[0]["error"];
+        assert_eq!(error["code"], "session-already-exists");
+        assert!(error["message"].as_str().unwrap().contains("new sessionId"));
+        assert!(error["diagnosticRef"].is_null());
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), original_calls);
+        assert_eq!(std::fs::read_to_string(&record_path).unwrap(), original);
+        assert_eq!(run_diagnostics(), original_diagnostics);
+    }
+
+    let ClientCommand::SessionStart(mut start) = session_start(&root) else {
+        unreachable!()
+    };
+    start.session_id = SessionId("fresh-id".into());
+    let mut fresh = live();
+    fresh.send(ClientCommand::SessionStart(start));
+    finish_turn(&mut fresh);
+    assert!(fresh.finish().success());
+    assert_eq!(fresh.events.last().unwrap()["outcome"], "closed");
+    let report = fixture_command(&root, &["diagnostics", "report", "--ref", reference])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let matches = report["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["code"], "turn-not-active");
+    assert_eq!(matches[0]["runId"], sid);
+    assert_eq!(format!("{sid}:{}", matches[0]["eventSeq"]), reference);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cli_live_eof_closes_session_and_record_failure_is_nonterminal() {
     assert_record_failure_is_nonterminal(true);
 }

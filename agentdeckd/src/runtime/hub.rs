@@ -571,14 +571,19 @@ async fn lifecycle_worker(
                 if closing.contains(&session_id)
                     || is_session_retiring(&retiring_sessions, &session_id).await
                 {
+                    // The previous terminal remains its run's last event.
+                    let _ = events_tx
+                        .send(ServerEvent::Error {
+                            session_id: None,
+                            error: super::router::duplicate_session_error(&session_id),
+                        })
+                        .await;
                     continue;
                 }
-                // 重复的 id 由 attach 保留原代理并返回 false，失败时也就不回滚别人的代理。
-                let attached = match &hc_bridge {
-                    Some(bridge) => bridge.attach(&start).await,
-                    None => false,
-                };
-                match router.start_session(start, events_tx.clone()).await {
+                match router
+                    .start_session_with_bridge(start, events_tx.clone(), hc_bridge.as_ref())
+                    .await
+                {
                     Ok(handle) => {
                         if let Some(bridge) = &hc_bridge {
                             bridge.registered(&session_id);
@@ -597,9 +602,7 @@ async fn lifecycle_worker(
                         .await;
                     }
                     Err(error) => {
-                        if let (Some(bridge), true) = (&hc_bridge, attached) {
-                            bridge.detach(&session_id);
-                        }
+                        let duplicate = error.code == super::router::SESSION_ALREADY_EXISTS;
                         send_lifecycle_error(
                             &events_tx,
                             &retiring_sessions,
@@ -608,11 +611,10 @@ async fn lifecycle_worker(
                         )
                         .await;
                         if !sessions.lock().await.contains_key(&session_id)
-                            && router.records.lock().await.contains_key(&session_id)
+                            && (duplicate || router.records.lock().await.contains_key(&session_id))
                         {
-                            // Keep the failed run's ID reserved until its queued
-                            // events and footer are written. Duplicate starts of
-                            // a retained session must not retire that session.
+                            // Later commands must not write into a failed or foreign run.
+                            // A duplicate of a live session leaves its owner routable.
                             retiring_sessions.lock().await.insert(session_id);
                         }
                     }
@@ -976,6 +978,10 @@ async fn write_event<W: AsyncWrite + Unpin>(
         | ServerEvent::TurnComplete { session_id, .. }
         | ServerEvent::VendorControl { session_id, .. }
         | ServerEvent::VendorPanelEvent { session_id, .. } => Some(session_id.clone()),
+        // A rejected start has no run. Keep its requested ID on the wire only.
+        ServerEvent::Error { error, .. } if error.code == super::router::SESSION_ALREADY_EXISTS => {
+            None
+        }
         ServerEvent::Error { session_id, .. } => session_id.clone(),
     };
     if let Some(session_id) = session_id {
@@ -1772,13 +1778,14 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert_eq!(events[0]["type"], "sessionStarted");
         assert_eq!(events[1]["type"], "sessionCapabilities");
         assert_eq!(events[2]["error"]["code"], "stub-start-failed");
         let record = read_run_record(&session_id);
-        assert_eq!(record.len(), events.len() + 2);
-        assert_eq!(record[1..record.len() - 1], events);
+        assert_eq!(events[3]["error"]["code"], "session-already-exists");
+        assert!(events[3]["sessionId"].is_null());
+        assert_eq!(record[1..record.len() - 1], events[..3]);
         assert_eq!(record.last().unwrap()["kind"], "runFooter");
         assert!(router.records.lock().await.is_empty());
     }
@@ -2009,11 +2016,15 @@ mod tests {
         let (daemon_stdout, mut client_from_daemon) = duplex(4096);
         let hub_task = tokio::spawn(hub.run(daemon_stdin, daemon_stdout));
 
-        write_command(&mut client_to_daemon, &eof_session_start("eof-session")).await;
+        write_command(
+            &mut client_to_daemon,
+            &eof_session_start("cleanup-failure-eof"),
+        )
+        .await;
         write_command(
             &mut client_to_daemon,
             &ClientCommand::SessionClose {
-                session_id: SessionId("eof-session".into()),
+                session_id: SessionId("cleanup-failure-eof".into()),
             },
         )
         .await;
@@ -2149,6 +2160,10 @@ mod tests {
         )
         .await;
 
+        assert!(matches!(
+            read_server_event(&mut client_from_daemon).await,
+            ServerEvent::Error { session_id: None, error } if error.code == "session-already-exists"
+        ));
         let mut late = String::new();
         assert!(
             tokio::time::timeout(

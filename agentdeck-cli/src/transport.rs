@@ -165,7 +165,9 @@ pub fn locate_daemon() -> std::io::Result<PathBuf> {
 pub fn run_daemon_diagnostics_report(
     profile: &str,
     data_dir: Option<&str>,
-) -> std::io::Result<String> {
+    reference: Option<&str>,
+) -> Result<String, crate::output::CliError> {
+    use crate::output::CliError;
     let path = locate_daemon()?;
     let mut cmd = Command::new(path);
     cmd.arg("--diagnostics-report")
@@ -174,13 +176,19 @@ pub fn run_daemon_diagnostics_report(
     if let Some(d) = data_dir {
         cmd.arg("--data-dir").arg(d);
     }
+    if let Some(reference) = reference {
+        cmd.arg("--diagnostic-ref").arg(reference);
+    }
     let out = cmd.output()?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(2) {
+        return Err(CliError::Usage(stderr.trim().to_owned()));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    Err(std::io::Error::other(format!(
+    Err(CliError::Transport(format!(
         "agentdeckd --diagnostics-report failed: {stderr}{stdout}"
     )))
 }

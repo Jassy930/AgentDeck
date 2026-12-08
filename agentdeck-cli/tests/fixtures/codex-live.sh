@@ -1,4 +1,7 @@
 #!/bin/sh
+if [ -n "${AGENTDECK_FIXTURE_INVOCATIONS:-}" ]; then
+  printf '%s %s\n' "$0" "$*" >> "$AGENTDECK_FIXTURE_INVOCATIONS"
+fi
 if [ "$1" = "--version" ]; then
   [ "${AGENTDECK_FIXTURE_VERSION_ERROR:-}" = 1 ] && exit 97
   printf '%s\n' "$AGENTDECK_FIXTURE_VERSION"

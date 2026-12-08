@@ -348,7 +348,9 @@ desktop 已通过 typed local client 接入 daemon 的历史读取、新建会�
    Codex 桌面会话仍待真实链路验收。
 
 `agentdeck session live` 的 stdin 接受现有 `ClientCommand` JSONL，stdout 连续输出协议
-事件和管理回复。客户端收到 `TurnFinished(nextState=ready)` 后可发送下一条 `TurnStart`；
+事件和管理回复。同一数据目录内，每次 `SessionStart` 都要使用新的 `sessionId`。复用已有记录的 ID
+会收到 `session-already-exists`；续聊已有线程时用新 `sessionId` 搭配原 `resumeThreadId`。
+客户端收到 `TurnFinished(nextState=ready)` 后可发送下一条 `TurnStart`；
 用 `TurnCancel` 取消当前轮，用 `SessionClose` 关闭会话，stdin EOF 会有序关闭并回收
 daemon。该入口使用固定 M0 选项（只读、never approval、medium），完整驱动示例见
 `agentdeck-cli/tests/support/live.rs`。

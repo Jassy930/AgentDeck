@@ -42,6 +42,7 @@ struct CliArgs {
     selfcheck: bool,
     /// One-shot mode: emit JSONL summary of diagnostic.log to stdout, exit 0.
     diagnostics_report: bool,
+    diagnostic_ref: Option<(String, u64)>,
     /// Print --version and exit.
     show_version: bool,
     /// Print --help and exit.
@@ -65,10 +66,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             }
             "--selfcheck" => out.selfcheck = true,
             "--diagnostics-report" => out.diagnostics_report = true,
+            "--diagnostic-ref" => {
+                let value = it
+                    .next()
+                    .ok_or("--diagnostic-ref requires runId:eventSeq")?;
+                let (id, seq) = value
+                    .rsplit_once(':')
+                    .filter(|(id, _)| !id.is_empty())
+                    .ok_or("invalid diagnostic reference: expected runId:eventSeq")?;
+                out.diagnostic_ref =
+                    Some((id.to_owned(), seq.parse().map_err(|_| "invalid eventSeq")?));
+            }
             "--version" | "-V" => out.show_version = true,
             "--help" | "-h" => out.show_help = true,
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if out.diagnostic_ref.is_some() && !out.diagnostics_report {
+        return Err("--diagnostic-ref requires --diagnostics-report".into());
     }
     Ok(out)
 }
@@ -109,6 +124,7 @@ fn print_help() {
            --data-dir <path>         Override data dir entirely (takes precedence).\n\
            --selfcheck               Run plumbing self-check and exit 0/1.\n\
            --diagnostics-report      Emit diagnostic.log summary as JSON and exit.\n\
+           --diagnostic-ref <ref>    Find runId:eventSeq in the full report log.\n\
            --version, -V             Print version and exit.\n\
            --help, -h                Show this help and exit.\n\
          \n\
@@ -168,11 +184,7 @@ fn run_selfcheck() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Diagnostics report: read diagnostic.log line-by-line, parse each as
-/// JSON, emit an aggregated summary JSON to stdout. Simplified from v1
-/// (no `--json`, no `--run-id` filter, no `--since-seconds`); Phase 5+
-/// can re-add those once the CLI has matching flags.
-fn run_diagnostics_report() -> ExitCode {
+fn run_diagnostics_report(reference: Option<(String, u64)>) -> ExitCode {
     let path = match diag::diagnostic_log_path() {
         Some(p) => p,
         None => {
@@ -182,6 +194,11 @@ fn run_diagnostics_report() -> ExitCode {
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
+        Err(e) if reference.is_some() && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if reference.is_some() => {
+            eprintln!("cannot read {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
         Err(e) => {
             // Missing log is not an error — just empty report.
             let summary = serde_json::json!({
@@ -193,6 +210,21 @@ fn run_diagnostics_report() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
+    if let Some((run_id, sequence)) = reference {
+        let matches: Vec<_> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["runId"].as_str() == Some(&run_id)
+                    && event["eventSeq"].as_u64() == Some(sequence)
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({"path": path, "diagnosticRef": format!("{run_id}:{sequence}"), "matches": matches})
+        );
+        return ExitCode::SUCCESS;
+    }
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut parsed = 0u64;
     let mut by_level: std::collections::BTreeMap<String, u64> = Default::default();
@@ -311,7 +343,7 @@ fn main() -> ExitCode {
         return run_selfcheck();
     }
     if args.diagnostics_report {
-        return run_diagnostics_report();
+        return run_diagnostics_report(args.diagnostic_ref);
     }
 
     match run_main_loop() {

@@ -46,10 +46,10 @@ pub fn handle_selfcheck(c: &mut Client, pretty: bool) -> Result<(), CliError> {
 pub fn handle_diagnostics_report(
     profile: &str,
     data_dir: Option<&str>,
+    reference: Option<&str>,
     pretty: bool,
 ) -> Result<(), CliError> {
-    let raw = transport::run_daemon_diagnostics_report(profile, data_dir)
-        .map_err(|e| CliError::Transport(e.to_string()))?;
+    let raw = transport::run_daemon_diagnostics_report(profile, data_dir, reference)?;
     let report: serde_json::Value = serde_json::from_str(&raw)?;
     println!("{}", render(&report, pretty));
     Ok(())

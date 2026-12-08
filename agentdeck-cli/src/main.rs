@@ -66,7 +66,11 @@ enum Cmd {
 #[derive(Subcommand)]
 enum DiagOp {
     /// Print a diagnostics report
-    Report,
+    Report {
+        /// Look up an exact diagnostic reference in the full log
+        #[arg(long = "ref", value_name = "runId:eventSeq")]
+        reference: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -206,7 +210,9 @@ fn run_sync(cli: &Cli) -> Result<(), CliError> {
             commands::handle_selfcheck(&mut c, pretty)
         }
         Cmd::Diagnostics { op } => match op {
-            DiagOp::Report => commands::handle_diagnostics_report(profile, data_dir, pretty),
+            DiagOp::Report { reference } => {
+                commands::handle_diagnostics_report(profile, data_dir, reference.as_deref(), pretty)
+            }
         },
         Cmd::Agent { op } => {
             let mut c = client::Client::connect(profile, data_dir)?;
