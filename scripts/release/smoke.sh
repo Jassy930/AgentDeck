@@ -99,6 +99,20 @@ if [[ "$kind" == desktop ]]; then
     done
     grep -Fxq Exec=agentdeck-desktop "$bundle/agentdeck.desktop"
     cmp "$root/assets/brand/agentdeck.png" "$bundle/agentdeck.png"
+
+    arch="$(dpkg --print-architecture)"
+    deb="$output_dir/agentdeck_$(release_deb_version "$version")_${arch}.deb"
+    dpkg-deb -x "$deb" "$scratch/deb"
+    system_app="$scratch/deb/usr/bin/agentdeck-desktop"
+    system_lib="$scratch/deb/usr/lib/agentdeck"
+    cmp "$system_app" "$desktop"
+    cmp "$system_lib/agentdeckd" "$daemon"
+    [[ ! -e "$system_lib/RELEASE-VERSION" ]]
+    grep -Fxq Exec=/usr/bin/agentdeck-desktop "$scratch/deb/usr/share/applications/agentdeck.desktop"
+    grep -Fxq Icon=agentdeck "$scratch/deb/usr/share/applications/agentdeck.desktop"
+    [[ "$(identify -format '%m %wx%h' "$scratch/deb/usr/share/icons/hicolor/256x256/apps/agentdeck.png")" == "PNG 256x256" ]]
+    run_smoke deb-desktop "$system_app" --selfcheck
+    grep -Fxq '{"status":"ok","surface":"desktop","ui":"gpui"}' "$scratch/deb-desktop.log"
   fi
   release_architecture "$desktop" "$target"
   release_architecture "$daemon" "$target"

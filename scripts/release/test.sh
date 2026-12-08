@@ -11,6 +11,8 @@ for crate in agentdeck-desktop agentdeckd agentdeck-protocol agentdeck-cli; do
   printf '[[package]]\nname = "%s"\nversion = "1.2.3"\n' "$crate" >> "$fixture/Cargo.lock"
 done
 [[ "$(release_version "$fixture" v1.2.3)" == 1.2.3 ]]
+[[ "$(release_deb_version 1.2.3-rc.1+ubuntu-1)" == 1.2.3~rc.1+ubuntu-1 ]]
+[[ "$(release_deb_version 1.2.3+build-1)" == 1.2.3+build-1 ]]
 if release_version "$fixture" v1.2.4 > /dev/null 2>&1; then
   release_fail 'accepted mismatched tag'; exit 1
 fi

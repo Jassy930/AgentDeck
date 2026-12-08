@@ -109,6 +109,36 @@ Icon=agentdeck
 Terminal=false
 Categories=Development;
 DESKTOP
+    # dpkg 管理系统安装；只有可整目录替换的 tar 包携带自更新标记。
+    deb="$stage/deb"
+    lib="$deb/usr/lib/agentdeck"
+    arch="$(dpkg --print-architecture)"
+    deb_version="$(release_deb_version "$version")"
+    mkdir -p "$lib" "$deb/usr/bin" "$deb/DEBIAN"
+    install -m755 "$bundle/agentdeck-desktop" "$bundle/agentdeckd" "$lib/"
+    ln -s ../lib/agentdeck/agentdeck-desktop "$deb/usr/bin/agentdeck-desktop"
+    mkdir -p "$deb/usr/share/applications"
+    sed 's|^Exec=.*|Exec=/usr/bin/agentdeck-desktop|' "$bundle/agentdeck.desktop" > "$deb/usr/share/applications/agentdeck.desktop"
+    icon_dir="$deb/usr/share/icons/hicolor/256x256/apps"
+    mkdir -p "$icon_dir"
+    convert "$bundle/agentdeck.png" -resize 256x256 "$icon_dir/agentdeck.png"
+    install -Dm644 "$bundle/LICENSE" "$deb/usr/share/doc/agentdeck/copyright"
+    cat > "$deb/DEBIAN/control" <<CONTROL
+Package: agentdeck
+Version: $deb_version
+Architecture: $arch
+Maintainer: Jassy <fengw930@163.com>
+Section: devel
+Priority: optional
+Depends: libc6 (>= 2.39), libgcc-s1, libfontconfig1, libfreetype6, libx11-xcb1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libvulkan1, libasound2t64, libssl3t64
+Recommends: mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core, curl, openssh-client
+Homepage: https://github.com/Jassy930/AgentDeck
+X-AgentDeck-Commit: $(git rev-parse HEAD)
+Description: Native desktop client for coding agents
+CONTROL
+    deb_name="agentdeck_${deb_version}_${arch}.deb"
+    dpkg-deb --root-owner-group --build "$deb" "$stage/$deb_name"
+    mv "$stage/$deb_name" "$output_dir/"
     desktop_root=AgentDeck
   fi
   COPYFILE_DISABLE=1 tar -czf "$stage/AgentDeck-$target.tar.gz" -C "$stage/desktop" "$desktop_root"

@@ -7,10 +7,14 @@ if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && "$2" != --check ) ]]; then
   echo "usage: $0 <asset-directory> [--check]" >&2
   exit 2
 fi
+source "$root/scripts/release/common.sh"
 asset_dir="$(cd "$1" && pwd)"
 version="$("$root/scripts/release/check-version.sh")"
 commit="$(git -C "$root" rev-parse HEAD)"
+deb_version="$(release_deb_version "$version")"
 assets=(
+  "agentdeck_${deb_version}_amd64.deb"
+  "agentdeck_${deb_version}_arm64.deb"
   AgentDeck-aarch64-apple-darwin.dmg
   AgentDeck-aarch64-apple-darwin.tar.gz
   AgentDeck-aarch64-unknown-linux-gnu.tar.gz
@@ -52,6 +56,14 @@ for asset in "${assets[@]}"; do
   [[ -f "$archive" && ! -L "$archive" ]] || fail "missing asset: $asset"
   # Linux 聚合 job 读不了 DMG；内容已由 macOS smoke 挂载核对，这里只要求存在并计入校验和。
   [[ "$asset" != *.dmg ]] || continue
+  if [[ "$asset" == *.deb ]]; then
+    arch="${asset##*_}"
+    [[ "$(dpkg-deb -f "$archive" Package)" == agentdeck ]] || fail "$asset package name mismatch"
+    [[ "$(dpkg-deb -f "$archive" Version)" == "$deb_version" ]] || fail "$asset version mismatch"
+    [[ "$(dpkg-deb -f "$archive" Architecture)" == "${arch%.deb}" ]] || fail "$asset architecture mismatch"
+    [[ "$(dpkg-deb -f "$archive" X-AgentDeck-Commit)" == "$commit" ]] || fail "$asset commit metadata mismatch"
+    continue
+  fi
   target="${asset#*-}"
   target="${target%.tar.gz}"
   target="${target%.zip}"

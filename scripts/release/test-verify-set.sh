@@ -63,9 +63,30 @@ done
 for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
   make_archive "$target" daemon
 done
+source "$root/scripts/release/common.sh"
+deb_version="$(release_deb_version "$version")"
+mkdir -p "$fixture/deb/DEBIAN"
+for arch in amd64 arm64; do
+  cat > "$fixture/deb/DEBIAN/control" <<CONTROL
+Package: agentdeck
+Version: $deb_version
+Architecture: $arch
+Maintainer: Test <test@example.org>
+Description: release fixture
+X-AgentDeck-Commit: $commit
+CONTROL
+  dpkg-deb --build "$fixture/deb" "$fixture/assets/agentdeck_${deb_version}_${arch}.deb" >/dev/null
+done
 verify="$root/scripts/release/verify-set.sh"
 "$verify" "$fixture/assets"
 "$verify" "$fixture/assets" --check
+
+deb="agentdeck_${deb_version}_amd64.deb"
+mv "$fixture/assets/$deb" "$fixture/$deb"
+expect_failure 'a missing Ubuntu package' "$verify" "$fixture/assets"
+cp "$fixture/assets/agentdeck_${deb_version}_arm64.deb" "$fixture/assets/$deb"
+expect_failure 'a mislabeled Ubuntu architecture' "$verify" "$fixture/assets"
+mv "$fixture/$deb" "$fixture/assets/$deb"
 
 asset=AgentDeck-aarch64-unknown-linux-gnu.tar.gz
 mv "$fixture/assets/$asset" "$fixture/$asset"

@@ -31,6 +31,15 @@ release_version() {
   printf '%s\n' "$version"
 }
 
+# Debian 用 ~ 表示排在正式版之前的预发行版本。
+release_deb_version() {
+  if [[ "${1%%+*}" == *-* ]]; then
+    printf '%s\n' "${1/-/\~}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 release_target() {
   case "$1:$2" in
     aarch64-apple-darwin:desktop|x86_64-apple-darwin:desktop|x86_64-unknown-linux-gnu:desktop|aarch64-unknown-linux-gnu:desktop|\
