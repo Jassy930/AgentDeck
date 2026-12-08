@@ -22,7 +22,16 @@ JSON
       if [ "$count" -eq 2 ]; then
         echo '{"type":"result","subtype":"success","is_error":false}'
       fi ;;
-    *'"subtype":"initialize"'*|*'"mode":"plan"'*'"subtype":"set_permission_mode"'*)
+    *'"type":"control_request"'*)
+      case "$frame" in
+        *'"subtype":"initialize"'*) ;;
+        *'"subtype":"set_permission_mode"'*)
+          case "$frame" in
+            *'"mode":"plan"'*) ;;
+            *) exit 3 ;;
+          esac ;;
+        *) exit 3 ;;
+      esac
       id=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id" ;;
     *) exit 3 ;;

@@ -349,11 +349,11 @@ desktop 已通过 typed local client 接入 daemon 的历史读取、新建会�
 
 `agentdeck session live` 的 stdin 接受现有 `ClientCommand` JSONL，stdout 连续输出协议
 事件和管理回复。同一数据目录内，每次 `SessionStart` 都要使用新的 `sessionId`。复用已有记录的 ID
-会收到 `session-already-exists`；续聊已有线程时用新 `sessionId` 搭配原 `resumeThreadId`。
+会收到 `session-already-exists`。续聊已有线程时，使用新的 `sessionId`，并将原线程的 `threadId` 填入 `resumeThreadId`。
 客户端收到 `TurnFinished(nextState=ready)` 后可发送下一条 `TurnStart`；
 `TurnCancel` 只取消当前轮，`SessionClose` 关闭会话。stdin EOF、坏输入或 Unix 终端的
-Ctrl+C 会关闭 daemon 输入、排空输出并等待进程回收。正常 EOF 退出码为 0，坏 JSON 为 3，
-Ctrl+C 清理成功后为 130。daemon 已写入诊断时，CLI 最终错误 JSON 保留同一 `diagnosticRef`。
+Ctrl+C 会关闭 daemon 输入、排空输出并等待进程回收。会话无错误时 EOF 退出码为 0，坏 JSON 为 3，
+Ctrl+C 清理成功后为 130。daemon 错误附带 `diagnosticRef` 时，CLI 最终错误 JSON 保留同一引用。
 
 Claude Code 的 `ActionDecision` 使用 `ActionRequest` 的 `requestId`。只有
 `canPersist=true` 的请求可以持久授权。其余请求收到 `persist=true` 会返回
