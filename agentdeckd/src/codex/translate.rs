@@ -848,6 +848,7 @@ fn completed_item_to_agent_item(item: &Value, kind: InFlightKind, accumulated: &
         InFlightKind::UserMessage => AgentItem::UserMessage {
             text: user_message_text(item),
             images: user_message_images(item),
+            origin: None,
             meta: AgentItemMeta::default(),
         },
         InFlightKind::Raw => AgentItem::Raw {

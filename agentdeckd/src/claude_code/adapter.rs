@@ -92,6 +92,24 @@ impl ClaudeCodeAdapter {
         // ponytail: unofficial workaround; if Anthropic re-weights custom
         // labels, the fallback is a PTY TUI shim (see magpie claudetui).
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "agentdeck");
+        // 会话在 hc 网络里有代理终端时，CC 执行的 `hc send/run` 以代理身份进行，且 `hc`
+        // （PATH 最前的启动脚本）执行的是本会话握手过的入口，不受之后别的会话改选影响。
+        if let Some(proxy) = crate::runtime::hc_bridge::proxy_terminal(&start.session_id) {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(proxy.bin).chain(std::env::split_paths(&inherited)),
+            );
+            // 嵌套 daemon 沿用外层的原始 PATH，入口按名字转发时也能找到底层 hc。
+            let entry_path =
+                std::env::var_os(crate::runtime::hc_bridge::HC_PATH_ENV).unwrap_or(inherited);
+            cmd.env("HC_TERMINAL_ID", proxy.terminal)
+                .env(crate::runtime::hc_bridge::HC_PATH_ENV, entry_path)
+                .env(crate::runtime::hc_bridge::HC_EXE_ENV, proxy.hc)
+                .env_remove("HC_SCOPE");
+            if let Ok(path) = path {
+                cmd.env("PATH", path);
+            }
+        }
         cmd.arg("--print")
             .arg("--output-format")
             .arg("stream-json")

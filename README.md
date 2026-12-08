@@ -57,7 +57,7 @@ macOS 旧 AppKit 客户端已经移除。新的 `agentdeck-desktop` 使用 Rust�
   安装使用官方原生脚本，在对应机器上执行：Unix 上 Codex 为 `curl -fsSL https://chatgpt.com/codex/install.sh | sh`，Claude Code 为 `curl -fsSL https://claude.ai/install.sh | bash`，均不依赖 npm。
   Windows 使用同一官方站点的 `install.ps1`，通过 PowerShell 执行，不修改执行策略；CLI 只接受原生 `.exe`，不执行 `.cmd` / `.bat` wrapper。发现位置与限制见[发布说明](docs/RELEASE.md#windows-桌面x64)。
   Codex 使用官方 `CODEX_NON_INTERACTIVE=1` 跳过安装器询问，不自动启动登录或卸载其他渠道的安装。
-  安装／更新均需二次确认，且要求 daemon 与桌面端协议一致（当前 v9）；旧 daemon 仍可读取历史，操作按钮禁用并提示先更新／重装 daemon。
+  安装／更新均需二次确认，且要求 daemon 与桌面端协议一致（当前 v11）；旧 daemon 仍可读取历史，操作按钮禁用并提示先更新／重装 daemon。
   请求不自动重试；断开或超时会终止安装／更新进程及其子进程。CLI 操作期间不能同时重装该机器的 daemon。
   安装结束后重新探测版本并刷新历史；首次登录须在目标机器运行官方 CLI 完成，AgentDeck 不处理登录凭据。
   App 内置的 Codex 不运行 CLI 自更新，点击更新会提示通过对应 App 更新；独立安装的 Codex 仍使用自身更新命令。
@@ -80,7 +80,16 @@ macOS 旧 AppKit 客户端已经移除。新的 `agentdeck-desktop` 使用 Rust�
   会话开始后的模式只跟 daemon 推送的事件变化；只有点击确认条的“确认开启”才切到跳过权限。
   输入框支持 ⌘V 粘贴图片（PNG/JPEG/GIF/WebP，单张 ≤3.75 MB），上方显示可删除的缩略图，可只发图片；
   剪贴板同时带文字时（如网页复制）只粘贴文字。发出的图片在记录的用户气泡里显示缩略图，重新打开会话时也会从 vendor 历史读回并显示。
-  断线或发送失败清除待决审批。daemon 协议未知或不是 v9 时禁用交互，历史仍可读取；发送前会在实际连接上再次确认协议。
+  断线或发送失败清除待决审批。daemon 协议未知或不是 v11 时禁用交互，历史仍可读取；发送前会在实际连接上再次确认协议。
+- 有 herdr-core（`hc`）终端时，侧栏搜索框上方出现 “会话 / Herdr” 两个 tab（默认会话，搜索只过滤当前 tab）。Herdr tab 列出各机器 hc 里上报状态的 agent 终端（where、app、状态，选中时每 3 秒刷新，未选中时 30 秒），只对 v11 daemon 请求，没有终端时不显示 tab 栏；AgentDeck 自己会话的代理终端不列出。
+  点开为只读视图：CC 终端按前台进程的 `~/.claude/sessions/<pid>.json` 或 `alma.session` 标签映射到会话、Codex 按标签映射，
+  映射到时复用历史读取显示结构化记录（状态变化与工作中约 15 秒重读），否则显示 `hc read` 的屏幕文本并每 3 秒刷新；不能发送、按键、新建或关闭。
+- 本机装了 hc 时，每个 Claude Code 会话在 hc 网络里有一个代理终端（标签 `agentdeck.session=<id>`）：其他 hc agent 可以 `hc send` 给它、
+  `hc wait` / `hc read` / `hc get` 它；消息在当前一轮结束后作为用户轮投递，气泡顶部标出来源（“来自 t4 ext” / “hc 通知” / “外部输入”，
+  只是 hc 声称的来源，不是认证）；有待决审批或提问时 hc 侧显示 `blocked`。会话里的 agent 用 Bash 调 `hc run/send` 时以代理身份进行，
+  子 agent 的汇报与退出通知回到会话。交给 agent 的外来消息统一标明“不是本会话用户的输入、来源是自称、不授予权限”，
+  工具审批照旧（免审批模式下外部指令同样不经审批，慎用）。hc 按机器页同一规则查找（Herdr 设置、`herdr-core` / `hc`），
+  运行中的 core 需为第 1 代且 ≥ 0.1.23。设 `AGENTDECK_HC_BRIDGE=0` 可关闭；没装 hc 时一切照旧。Codex 会话、跨机和中途注入暂不支持。
 - 透明标题栏下为红绿灯留出顶部空间，空态与会话态顶部均按系统偏好处理双击；
   打开窗口后搜索框默认聚焦。
 - 退出快捷键使用平台 secondary 修饰键（macOS 为 Command+Q，Linux/Windows 为 Ctrl+Q）；macOS 还可通过 AgentDeck 菜单中的“退出 AgentDeck”退出。
@@ -153,6 +162,15 @@ Windows 使用原生 `agentdeckd.exe` 和平台 PATH；vendor 发现跳过 shell
 Windows 客户端需安装 OpenSSH `ssh.exe`。当前远端启动和安装仅支持 Linux/macOS，
 不支持 Windows 主机作为 SSH 目标；真实 Windows SSH 联通性尚须单独验收。
 
+在机器页可以管理 herdr-core（hc）。本机卡片显示已安装版本和绝对路径，先查 Herdr 的
+`settings.json` 中的 `core`，再查 PATH 和平台默认目录。缺失时点「安装 hc」，以当前用户运行
+Herdr 官方安装器，固定安装 0.1.23。旧版可点「升级 hc」从原路径更新，包管理器安装则显示原渠道的升级命令。
+
+远端卡片的「安装 hc 并加入 hc 网络」会将 SSH 目标登记到本机当前 hc session，之后可通过该账户访问远端终端和文件。
+本机须已安装 hc 0.1.23 或更高版本。AgentDeck 会复用已登记的默认远端 session，由 hc 按需传包，
+并通过实际握手核对远端 core 版本。同代低版本从远端原路径升级；可在卡片上刷新查看当前连接状态。
+离线登记显示为未连接。hc 的安装和升级保留该机器现有的 agentdeckd 连接。
+
 机器卡片提供「检查更新」，读取当前常驻连接中运行的 `agentdeckd` 版本，与桌面配套版本比较；
 检查不查询 GitHub 最新发布，也不主动重启连接。检查期间显示「检查中…」，失败显示具体原因并保留上次成功读取的版本和协议，
 并与该机器的 CLI 安装／更新、daemon 安装／升级互斥。本机 `agentdeckd` 随桌面 App 一起更新。
@@ -202,7 +220,7 @@ Codex schema 已验证基线为 `codex-cli 0.155.0-alpha.16`，完整版本写�
 两类操作可能选择不同运行时：历史优先当前桌面端，避免旧 CLI 无法读取新版保存的记录；
 live session 涉及发送任务，仍使用经过验证的版本。
 执行失败、非法输出、超时或清理失败立即报错。版本探测与 app-server 启动使用
-同一个规范化绝对路径。AgentDeck 自身 IPC 为 v9，支持 `AgentInstall` / `AgentUpdate`；历史成功回复可携带中立的 warnings。
+同一个规范化绝对路径。AgentDeck 自身 IPC 为 v11，支持 `AgentInstall` / `AgentUpdate`、只读终端宿主 `TerminalList` / `TerminalRead`；历史成功回复可携带中立的 warnings。
 
 需要指定某一份运行时时，可设置 `AGENTDECK_CODEX_BIN` 为 Codex 可执行文件的绝对
 路径；设置后只使用该路径，错误时不自动回退。离线测试也通过这个入口绑定假程序。

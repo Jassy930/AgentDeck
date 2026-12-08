@@ -1035,6 +1035,42 @@
             "command"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "daemon 所在机器上终端宿主里的 agent 终端；没有终端宿主时回空列表。",
+          "properties": {
+            "command": {
+              "enum": [
+                "terminalList"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "只读取一个终端当前的屏幕文本。",
+          "properties": {
+            "command": {
+              "enum": [
+                "terminalRead"
+              ],
+              "type": "string"
+            },
+            "terminal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command",
+            "terminal"
+          ],
+          "type": "object"
         }
       ],
       "title": "ClientCommand"
@@ -1118,6 +1154,17 @@
                   "default": {
                     "vendorExtensions": {}
                   }
+                },
+                "origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/MessageOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。"
                 },
                 "text": {
                   "type": "string"
@@ -1487,6 +1534,58 @@
           ],
           "type": "object"
         },
+        "MessageOrigin": {
+          "additionalProperties": false,
+          "description": "外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。",
+          "properties": {
+            "address": {
+              "description": "发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/definitions/MessageOriginKind"
+            },
+            "name": {
+              "description": "发送方名字（有则带）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "MessageOriginKind": {
+          "oneOf": [
+            {
+              "description": "另一个 agent 署名发来的消息。",
+              "enum": [
+                "agent"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "终端宿主自己的通知（子终端退出、等待确认等）。",
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "未署名的输入：人或未设身份的进程。",
+              "enum": [
+                "external"
+              ],
+              "type": "string"
+            }
+          ]
+        },
         "PlanStep": {
           "additionalProperties": false,
           "properties": {
@@ -1580,6 +1679,17 @@
                   "default": {
                     "vendorExtensions": {}
                   }
+                },
+                "origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/MessageOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。"
                 },
                 "text": {
                   "type": "string"
@@ -2091,6 +2201,58 @@
           ],
           "type": "object"
         },
+        "MessageOrigin": {
+          "additionalProperties": false,
+          "description": "外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。",
+          "properties": {
+            "address": {
+              "description": "发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/definitions/MessageOriginKind"
+            },
+            "name": {
+              "description": "发送方名字（有则带）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "MessageOriginKind": {
+          "oneOf": [
+            {
+              "description": "另一个 agent 署名发来的消息。",
+              "enum": [
+                "agent"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "终端宿主自己的通知（子终端退出、等待确认等）。",
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "未署名的输入：人或未设身份的进程。",
+              "enum": [
+                "external"
+              ],
+              "type": "string"
+            }
+          ]
+        },
         "PlanStep": {
           "additionalProperties": false,
           "properties": {
@@ -2361,6 +2523,17 @@
                   "default": {
                     "vendorExtensions": {}
                   }
+                },
+                "origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/MessageOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。"
                 },
                 "text": {
                   "type": "string"
@@ -2790,6 +2963,58 @@
           ],
           "type": "object"
         },
+        "MessageOrigin": {
+          "additionalProperties": false,
+          "description": "外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。",
+          "properties": {
+            "address": {
+              "description": "发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/definitions/MessageOriginKind"
+            },
+            "name": {
+              "description": "发送方名字（有则带）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "MessageOriginKind": {
+          "oneOf": [
+            {
+              "description": "另一个 agent 署名发来的消息。",
+              "enum": [
+                "agent"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "终端宿主自己的通知（子终端退出、等待确认等）。",
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "未署名的输入：人或未设身份的进程。",
+              "enum": [
+                "external"
+              ],
+              "type": "string"
+            }
+          ]
+        },
         "PlanStep": {
           "additionalProperties": false,
           "properties": {
@@ -3082,6 +3307,17 @@
                   "default": {
                     "vendorExtensions": {}
                   }
+                },
+                "origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/MessageOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。"
                 },
                 "text": {
                   "type": "string"
@@ -3836,6 +4072,58 @@
             "mediaType"
           ],
           "type": "object"
+        },
+        "MessageOrigin": {
+          "additionalProperties": false,
+          "description": "外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。",
+          "properties": {
+            "address": {
+              "description": "发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/definitions/MessageOriginKind"
+            },
+            "name": {
+              "description": "发送方名字（有则带）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "MessageOriginKind": {
+          "oneOf": [
+            {
+              "description": "另一个 agent 署名发来的消息。",
+              "enum": [
+                "agent"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "终端宿主自己的通知（子终端退出、等待确认等）。",
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "未署名的输入：人或未设身份的进程。",
+              "enum": [
+                "external"
+              ],
+              "type": "string"
+            }
+          ]
         },
         "PlanStep": {
           "additionalProperties": false,
@@ -5075,8 +5363,88 @@
       ],
       "title": "SessionStart",
       "type": "object"
+    },
+    "TerminalInfo": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "definitions": {
+        "AgentKind": {
+          "enum": [
+            "codex",
+            "claude_code"
+          ],
+          "type": "string"
+        }
+      },
+      "description": "终端宿主（如 herdr-core）里的一个 agent 终端，只读展示用。 `app` / `state` / `kind` 是程序自己上报的原词，不翻译。",
+      "properties": {
+        "address": {
+          "description": "宿主内地址，如 `t5`；其他机器上的为 `machine/t7`。",
+          "type": "string"
+        },
+        "agentKind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "能识别出的 agent。"
+        },
+        "app": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "default": null,
+          "description": "映射到该 agent 的历史会话时给出，客户端可用 History Read 显示结构化记录。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "title": "TerminalInfo",
+      "type": "object"
     }
   },
-  "title": "AgentDeck Protocol v9",
+  "title": "AgentDeck Protocol v11",
   "type": "object"
 }

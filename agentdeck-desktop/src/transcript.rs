@@ -129,7 +129,12 @@ pub fn describe(item: &AgentItem) -> Block {
 
 fn describe_clipping(item: &AgentItem, clipped: &mut Vec<(SharedString, SharedString)>) -> Block {
     match item {
-        AgentItem::UserMessage { text, images, meta } => {
+        AgentItem::UserMessage {
+            text,
+            images,
+            origin,
+            meta,
+        } => {
             match meta
                 .vendor_extensions
                 .get(CONTEXT_KIND_KEY)
@@ -153,8 +158,11 @@ fn describe_clipping(item: &AgentItem, clipped: &mut Vec<(SharedString, SharedSt
                         )
                     }
                 }
+                // 会话外投递的一轮：气泡顶部标出来源（hc 声称的来源，不是认证）。实时流的
+                // `origin` 来自事件；历史回放在读取入口（`daemon::restore_external_input`）还原。
                 None => Block {
                     images: decode_images(images),
+                    status: origin.as_ref().map(|origin| origin.label().into()),
                     ..Block::message("你", text, false)
                 },
             }
@@ -796,6 +804,16 @@ pub fn render(
                                         }),
                                     ))
                                 })
+                                .when_some(block.status.clone(), |bubble, origin| {
+                                    bubble.child(
+                                        div()
+                                            .mb_1()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(muted)
+                                            .child(origin),
+                                    )
+                                })
                                 .when(!block.body.is_empty(), |bubble| bubble.child(body)),
                         )
                         .into_any_element()
@@ -1206,6 +1224,7 @@ mod tests {
                     AgentItem::UserMessage {
                         text: " ".into(),
                         images: Vec::new(),
+                        origin: None,
                         meta: meta(),
                     },
                     assistant(),
@@ -1225,6 +1244,7 @@ mod tests {
         let message = |text: String| AgentItem::UserMessage {
             images: Vec::new(),
             text,
+            origin: None,
             meta: meta(),
         };
         let blocks = prepare(vec![
@@ -1434,6 +1454,7 @@ mod tests {
         let user = |text: &str| AgentItem::UserMessage {
             text: text.into(),
             images: Vec::new(),
+            origin: None,
             meta: meta(),
         };
         let think = |text: &str| AgentItem::Reasoning {
@@ -1486,15 +1507,56 @@ mod tests {
             describe(&AgentItem::UserMessage {
                 text: text.into(),
                 images: Vec::new(),
+                origin: None,
                 meta,
             })
         };
         let typed = describe(&AgentItem::UserMessage {
             text: "/model opus".into(),
             images: Vec::new(),
+            origin: None,
             meta: meta(),
         });
         assert_eq!((typed.label, typed.summary), ("你", None));
+        // hc 代理投递的一轮仍是用户气泡，来源放在状态行。
+        let delivered = describe(&AgentItem::UserMessage {
+            text: "hi".into(),
+            images: Vec::new(),
+            origin: Some(agentdeck_protocol::MessageOrigin {
+                kind: agentdeck_protocol::MessageOriginKind::Agent,
+                address: Some("t4".into()),
+                name: Some("ext".into()),
+            }),
+            meta: meta(),
+        });
+        assert_eq!(delivered.label, "你");
+        assert_eq!(delivered.status, Some("来自 t4 ext".into()));
+        assert_eq!(typed.status, None);
+        // 本地输入（origin 为空）即使是一整段外部输入包装，也按原文显示，不在这里解包。
+        let wrapped = agentdeck_protocol::MessageOrigin {
+            kind: agentdeck_protocol::MessageOriginKind::External,
+            address: None,
+            name: None,
+        }
+        .wrap_external("abc", "hc", "note", "  body");
+        let local = describe(&AgentItem::UserMessage {
+            text: wrapped,
+            images: Vec::new(),
+            origin: None,
+            meta: meta(),
+        });
+        assert_eq!(local.status, None);
+        assert!(
+            local.body.contains("agentdeck-external-input id=\"abc\"")
+                && local.body.contains("note")
+        );
+        let pasted = describe(&AgentItem::UserMessage {
+            text: "<hc from=\"t4 ext\">x</hc>".into(),
+            images: Vec::new(),
+            origin: None,
+            meta: meta(),
+        });
+        assert_eq!(pasted.status, None);
 
         let output = context("output", "Set model\nmore");
         assert_eq!(output.label, "命令输出");
@@ -1513,6 +1575,7 @@ mod tests {
         let message = || AgentItem::UserMessage {
             text: "消息".into(),
             images: Vec::new(),
+            origin: None,
             meta: meta(),
         };
         let process = || AgentItem::Reasoning {
@@ -1568,6 +1631,7 @@ mod tests {
                 AgentItem::UserMessage {
                     text: text.into(),
                     images: Vec::new(),
+                    origin: None,
                     meta: meta(),
                 },
                 AgentItem::AssistantMessage {
@@ -1584,6 +1648,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "cG5n".into(),
                 }],
+                origin: None,
                 meta: meta(),
             }],
         }]);
@@ -1625,6 +1690,7 @@ mod tests {
         let message = |text: &str| AgentItem::UserMessage {
             text: text.into(),
             images: Vec::new(),
+            origin: None,
             meta: meta(),
         };
         let history: Rc<[Block]> = prepare(vec![HistoryTurn {

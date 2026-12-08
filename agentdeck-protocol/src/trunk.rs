@@ -151,6 +151,115 @@ pub struct AgentItemMeta {
     pub vendor_extensions: BTreeMap<String, serde_json::Value>,
 }
 
+/// 外部投递的用户轮的来源。只表示终端宿主“声称”的来源，不是认证；内容按不可信处理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MessageOrigin {
+    pub kind: MessageOriginKind,
+    /// 发送方地址，如 `t4` 或 `machine/t7`（`agent` 时有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// 发送方名字（有则带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl MessageOrigin {
+    /// 界面与代理终端摘要共用的短标记，如“来自 t4 ext”。
+    pub fn label(&self) -> String {
+        match self.kind {
+            MessageOriginKind::Agent => {
+                let from: Vec<&str> = [self.address.as_deref(), self.name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                format!("来自 {}", from.join(" "))
+            }
+            MessageOriginKind::Notice => "hc 通知".into(),
+            MessageOriginKind::External => "外部输入".into(),
+        }
+    }
+
+    /// 把外部输入包成送给 agent 的正文（格式见 `docs/plans/2026-12-07-hc-proxy-phase1-design.md`
+    /// “评审修复”）：首尾行带同一个随机 `id`，正文逐字保留；`note` 是第 2 行的单行提示。
+    /// 历史回放保留这段原文，客户端用 [`Self::unwrap_external`] 还原来源。
+    pub fn wrap_external(&self, id: &str, via: &str, note: &str, body: &str) -> String {
+        let clean = |value: &str| -> String {
+            value
+                .chars()
+                .map(|c| match c {
+                    '"' | '<' | '>' | '&' => '?',
+                    c if c.is_control() => '?',
+                    c => c,
+                })
+                .collect()
+        };
+        let kind = match self.kind {
+            MessageOriginKind::Agent => "agent",
+            MessageOriginKind::Notice => "notice",
+            MessageOriginKind::External => "external",
+        };
+        let id = clean(id);
+        let mut attrs = format!("id=\"{id}\" via=\"{}\" kind=\"{kind}\"", clean(via));
+        for (key, value) in [("from", &self.address), ("name", &self.name)] {
+            if let Some(value) = value {
+                attrs.push_str(&format!(" {key}=\"{}\"", clean(value)));
+            }
+        }
+        let note = note.replace(['\r', '\n'], " ");
+        format!(
+            "<{EXTERNAL_INPUT_TAG} {attrs}>\n{note}\n{body}\n</{EXTERNAL_INPUT_TAG} id=\"{id}\">"
+        )
+    }
+
+    /// 还原 [`Self::wrap_external`] 的结果：返回来源与正文。首尾 `id` 不一致或不是完整包装时返回 `None`。
+    pub fn unwrap_external(text: &str) -> Option<(MessageOrigin, &str)> {
+        let rest = text
+            .trim_end()
+            .strip_prefix('<')?
+            .strip_prefix(EXTERNAL_INPUT_TAG)?
+            .strip_prefix(' ')?;
+        let (attrs, rest) = rest.split_once(">\n")?;
+        let attrs = format!(" {attrs}");
+        let attr = |key: &str| -> Option<String> {
+            let needle = format!(" {key}=\"");
+            let start = attrs.find(&needle)? + needle.len();
+            let len = attrs[start..].find('"')?;
+            Some(attrs[start..start + len].to_string())
+        };
+        let id = attr("id")?;
+        let (_note, rest) = rest.split_once('\n')?;
+        let body = rest.strip_suffix(format!("</{EXTERNAL_INPUT_TAG} id=\"{id}\">").as_str())?;
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        let kind = match attr("kind")?.as_str() {
+            "agent" => MessageOriginKind::Agent,
+            "notice" => MessageOriginKind::Notice,
+            "external" => MessageOriginKind::External,
+            _ => return None,
+        };
+        let origin = MessageOrigin {
+            kind,
+            address: attr("from"),
+            name: attr("name"),
+        };
+        Some((origin, body))
+    }
+}
+
+/// 外部输入包装的标签名，见 [`MessageOrigin::wrap_external`]。
+pub const EXTERNAL_INPUT_TAG: &str = "agentdeck-external-input";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageOriginKind {
+    /// 另一个 agent 署名发来的消息。
+    Agent,
+    /// 终端宿主自己的通知（子终端退出、等待确认等）。
+    Notice,
+    /// 未署名的输入：人或未设身份的进程。
+    External,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AgentItem {
@@ -159,6 +268,9 @@ pub enum AgentItem {
         /// 用户随消息发送的图片（历史回放时由 vendor 记录内联带出）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        /// 不是本客户端输入、而是从会话外投递进来的用户轮；缺省即本地输入。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<MessageOrigin>,
         #[serde(default)]
         meta: AgentItemMeta,
     },
@@ -627,6 +739,37 @@ pub enum ClientCommand {
         #[serde(rename = "agentKind")]
         agent_kind: AgentKind,
     },
+    /// daemon 所在机器上终端宿主里的 agent 终端；没有终端宿主时回空列表。
+    TerminalList,
+    /// 只读取一个终端当前的屏幕文本。
+    TerminalRead {
+        terminal: String,
+    },
+}
+
+/// 终端宿主（如 herdr-core）里的一个 agent 终端，只读展示用。
+/// `app` / `state` / `kind` 是程序自己上报的原词，不翻译。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalInfo {
+    /// 宿主内地址，如 `t5`；其他机器上的为 `machine/t7`。
+    pub address: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// 能识别出的 agent。
+    #[serde(default)]
+    pub agent_kind: Option<AgentKind>,
+    /// 映射到该 agent 的历史会话时给出，客户端可用 History Read 显示结构化记录。
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

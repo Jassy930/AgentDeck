@@ -49,6 +49,12 @@ legacy EOF/cancel 缺少终态时，writer 排空全部事件后补 footer，连
 `codex_cleanup_completed` 包含 child wait 与进程组清理结果。自由文本 prompt、vendor
 frame 和 stderr 不写入生命周期诊断。
 
+hc 代理（`runtime/hc_bridge.rs`）只写进程级诊断：`hc_bridge_unavailable`（core 不满足第 1 代且 ≥ 0.1.23、握手失败，
+或 socket 绑定失败、私有 `hc` 启动脚本写不出或在本会话环境里执行不了（如 noexec 的 TMPDIR），带程序路径与版本或错误；会话按基础会话启动）、`hc_bridge_attach`（bridge 握手成功后，会话 id 与代理终端地址）、
+`hc_bridge_attach_failed`（`hc run` 失败、超时或 bridge 未握手的原因，会话照常启动但不在 hc 网络里）、
+`hc_bridge_rejected`（凭据不符或已绑定时的第二条连接）、`hc_bridge_detach`。消息内容不写日志。会话在 hc 里看不到时：
+确认机器页能找到 hc、`AGENTDECK_HC_BRIDGE` 不是 `0`，再查这几条；代理终端里的 `hc read <代理>` 能看到投递与本轮结束的摘要。
+
 记录 open/append/close 失败会发非 terminal `record_write_failed`，CLI 显示告警并继续
 等待真实 turn/session terminal；连续 append 失败仅首次告警，终态写入仍失败时再告警。
 iOS fixture 消费方同样保留 warning 后的 streaming 和会话状态。诊断写入失败使用

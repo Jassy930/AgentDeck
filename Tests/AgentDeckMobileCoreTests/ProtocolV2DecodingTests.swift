@@ -306,6 +306,21 @@ final class ProtocolV2DecodingTests: XCTestCase {
         }
     }
 
+    func testTerminalCommandsWireEncodingAndDecoding() throws {
+        let list = try JSONEncoder().encode(ClientCommand.terminalList)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: list) as? [String: String],
+            ["command": "terminalList"])
+
+        let expected = ["command": "terminalRead", "terminal": "t5"]
+        let encoded = try JSONEncoder().encode(ClientCommand.terminalRead(terminal: "t5"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: encoded) as? [String: String], expected)
+        let wire = try JSONSerialization.data(withJSONObject: expected)
+        guard case let .terminalRead(terminal) = try JSONDecoder().decode(ClientCommand.self, from: wire)
+        else { return XCTFail("expected terminalRead") }
+        XCTAssertEqual(terminal, "t5")
+    }
+
     func testEncodeClientCommandSessionStartCodex() throws {
         let cmd: ClientCommand = .sessionStart(SessionStart(
             sessionId: "session-1",
@@ -470,6 +485,30 @@ final class ProtocolV2DecodingTests: XCTestCase {
         XCTAssertEqual(roundTripped.warnings.count, 1)
         XCTAssertEqual(roundTripped.warnings[0].code, warning.code)
         XCTAssertEqual(roundTripped.warnings[0].message, warning.message)
+    }
+
+    func testUserMessageOriginDecodesAndRoundTrips() throws {
+        let json = """
+        {"kind":"userMessage","text":"hi","origin":{"kind":"agent","address":"t4","name":"ext"},
+         "meta":{"vendorExtensions":{}}}
+        """
+        let item = try JSONDecoder().decode(AgentItem.self, from: Data(json.utf8))
+        guard case let .userMessage(text, origin, _) = item else { return XCTFail("expected userMessage") }
+        XCTAssertEqual(text, "hi")
+        XCTAssertEqual(origin, MessageOrigin(kind: "agent", address: "t4", name: "ext"))
+
+        let wire = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(item)) as? [String: Any])
+        XCTAssertEqual((wire["origin"] as? [String: Any])?["address"] as? String, "t4")
+
+        // v10 及以前没有 origin：缺省为 nil，编码时也不写出。
+        let legacy = try JSONDecoder().decode(
+            AgentItem.self, from: Data(#"{"kind":"userMessage","text":"x"}"#.utf8))
+        guard case let .userMessage(_, none, _) = legacy else { return XCTFail("expected userMessage") }
+        XCTAssertNil(none)
+        let legacyWire = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
+        XCTAssertNil(legacyWire["origin"])
     }
 
     func testHistoryReplyDefaultsMissingWarningsAndOmitsEmptyWarnings() throws {

@@ -133,7 +133,7 @@ fn release_target(uname: &str) -> Result<&'static str, String> {
     }
 }
 
-fn ssh(host: &str) -> Command {
+pub(crate) fn ssh(host: &str) -> Command {
     let mut command = crate::platform::command("ssh");
     command.args(daemon::SSH_OPTIONS).args(["--", host]);
     command

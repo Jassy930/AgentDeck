@@ -8,7 +8,7 @@
   fake 集成、Swift 和 CLI 自检通过；真实 Codex 四轮 M0 在下述临时配置覆盖环境通过，
   默认本机配置仍不兼容，历史列表首轮超时、复验通过但耗时接近 deadline。
   iOS iPhone 17 Simulator 已执行 21 项测试且全部通过。详见 [M0 CLI 实施记录](plans/2026-09-21-backend-m0-cli-implementation.md)。
-- 当前桌面边界：GPUI 桌面已连接 daemon，使用 `AgentList`、`History` 与续聊所需的
+- 当前桌面边界：GPUI 桌面已连接 daemon，使用 `AgentList`、`History` 与新建会话、续聊所需的
   SessionStart / TurnStart / TurnCancel / ActionDecision；Claude Code 续聊已真实验证，
   Codex 从桌面发送未验证，本页其余 backend 能力仍不能视为桌面端可用能力。
 - 运行时策略：复用本机 Codex，macOS 桌面端优先、CLI 兜底。历史 list/read 接受首个
@@ -27,7 +27,7 @@
 - desktop 接入前的目标边界：
   `docs/plans/2026-08-17-codex-app-server-lifecycle-adr.md` 与
   `docs/plans/2026-08-17-agentdeckd-minimum-stable-boundary-design.md`。代码实现包含生命周期、streaming/item identity、持久 CLI 与 RunRecord/diagnostics；
-  M0 已完成限定环境验收；GPUI desktop 已接入历史与续聊。
+  M0 已完成限定环境验收；GPUI desktop 已接入历史、新建会话与续聊。
 
 ## 状态定义
 
@@ -85,6 +85,8 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 | Claude Code | 客户端可见实时 delta | 较完整 | text/thinking delta 按 content block 累计成 Streaming 快照（itemId=`<messageId>:<index>`），随后的 assistant snapshot 用同一 itemId 收为 Completed。 | `agentdeckd/src/claude_code/translate.rs` |
 | Claude Code | 审批 | 部分 | `can_use_tool` control request → `ActionRequest`（requestId=control request_id）；decision 回 `control_response` allow(updatedInput)/deny，`persist` 附带 `updatedPermissions`。v8 起附完整 `detail`（命令、patch、写入内容、计划 markdown）、`canPersist`，ExitPlanMode 映射为 `approvePlan`，AskUserQuestion 映射为 `answerQuestions`（`questions` 中立结构，approve 带 `answers` 写入 `updatedInput.answers`），deny 可带反馈 `message`。离线 fake 与真实 allow/deny/persist/计划拒绝后改计划均验证；桌面按会话 Approval 能力展示完整审批卡，多个 requestId 排队，断线和写失败清空；权限卡与问答卡的点击、草稿保留及滚动已通过 fake daemon 实窗验证；本轮未重跑真实 vendor E2E。 | `agentdeckd/src/claude_code/session.rs`、`agentdeckd/src/claude_code/translate.rs` |
 | shared | 图片输入 | 部分 | v9 `TurnStart` / `InitialTurn.images`（png/jpeg/gif/webp base64 内联）；router 与 Codex owner 校验“文字或图片至少一项、格式受支持”。Codex 译为 `{"type":"image","url":"data:…"}`，CC 带图时 `content` 改为 text + image(base64) block 数组，纯文字仍是字符串。`AgentItem::UserMessage.images` 在历史回放时带出用户图片（CC base64 image block、Codex data URL）。离线单测覆盖两侧格式化、校验与历史解析；CC 真实收图与真实历史带图已验证，Codex 未验证。 | `agentdeckd/src/codex/session.rs`、`agentdeckd/src/claude_code/session.rs` |
+| shared | 终端宿主只读（herdr-core） | 部分 | v10 `TerminalList` / `TerminalRead`：经 `hc connect` 的 `terminal.list` 只列上报过 7501 状态的 agent 终端，`hc read --json` 取屏幕；没装 hc 回空列表，hc 卡住 5 秒超时回错误；CC 终端按前台 pid 的 `~/.claude/sessions/<pid>.json`（未文档化内部文件，只读 `sessionId`）再按 `alma.session` 标签映射，Codex 只按标签，`machine/tN` 不映射。离线单测覆盖解析与映射，`agentdeckd/tests/terminals_hc.rs` 用临时 `HC_SESSION` 加探针终端经真实 daemon stdin 验证；本机真实 core 只读冒烟与桌面截图已做。未做事件推送（桌面 3 秒轮询）、远端 hc 实测。 | `agentdeckd/src/terminals.rs` |
+| shared | 会话加入 hc 网络（C′ 第一阶段） | 部分 | 本机装了 hc 时每个 CC 会话起代理终端（`agentdeckd bridge`，标签 `agentdeck.session`），经本地 Unix socket（目录 0700、socket 0600）回连 daemon；CC 子进程注入 `HC_TERMINAL_ID=<代理>`；外来消息每会话 FIFO，turn 结束后作为带 `UserMessage.origin`（v11）的用户轮投递；状态 idle / working / blocked(permission\|question) 以 OSC 7501 镜像，收信立刻报 working（已 blocked 时不覆盖），每轮结束按序报 idle 保证 hc `turn` 与投递对齐；送给 CC 的正文统一包成外部输入（随机 id 定界、来源自称、不授予权限）；bridge 以一次性凭据握手、绑定后不可替换；hc 按机器页规则发现并要求 core 第 1 代 ≥ 0.1.23；`SessionClosed` 或 daemon 退出时代理终端退出并被 `--rm` 删除。`agentdeckd/tests/hc_bridge.rs` 用 fake claude + 临时 `HC_SESSION` 覆盖设计 7.5 的离线验收与降级。已知：hc 0.1.23 的忙时 `send --wait` 在当前一轮结束时返回，不等自己那一轮。未做：Codex、跨机、中途注入、`hc interrupt`、持久化、真实 vendor 会话探针。 | `agentdeckd/src/runtime/hc_bridge.rs` |
 | Claude Code | history list/read | 部分 | 能扫描 CC 原生 JSONL 并构造列表和读取结果；这是本地格式解析，需随受支持 CC 版本持续验证保真性。 | `agentdeckd/src/claude_code/history.rs` |
 | Claude Code | history rename | 部分 | 通过 CC 原生 resume/name 命令更新标题；单测只覆盖 custom-title 解析，真实 rename 仅存在门控 E2E，本次盘点未记录该 E2E 的实跑回执。 | `agentdeckd/src/claude_code/history.rs`、`agentdeck-cli/tests/e2e_claude_code.rs` |
 | Claude Code | history archive/unarchive | 未接通 | archive 对普通 print session 没有稳定原生语义，可能返回不支持；unarchive 当前只是无效果 Ack。 | `agentdeckd/src/claude_code/history.rs`、`agentdeckd/src/claude_code/adapter.rs` |
@@ -94,7 +96,7 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 | observability | diagnostic log/report | 部分 | Codex lifecycle 已覆盖 spawn/version/PID、RPC、turn outcome、interrupt、cleanup；failure diagnosticRef 仅在成功落盘后返回，对应实际 runId/eventSeq。写失败省略引用并保留 stderr fallback；审批/history 等 M0 外路径尚未贯通。 | `agentdeckd/src/diag.rs`、`agentdeckd/src/codex/session.rs` |
 | quality | 默认测试离线安全 | 较完整 | 真实 session、prompt、history、auth 和 vendor process 测试统一只认 `AGENTDECK_E2E=1`；普通 version/auth probe 使用可注入 fake。marker tripwire 通过临时 HOME 隔离用户 vendor history 与默认 AgentDeck data dir，并通过 `AGENTDECK_CODEX_BIN` 绑定 Codex marker，验证标准 workspace tests 不执行 vendor shim；macOS workflow 已配置该门禁，首个 hosted run 已在 2026-08-18 通过。普通 passed 仍不代表真实 E2E 已执行。 | `agentdeckd/tests/support/mod.rs`、`scripts/verify-offline-tests.sh`、`.github/workflows/offline-ci.yml` |
 | CLI | admin、session、history | 部分 | session live 在一个 daemon 连接上双向转发 typed JSONL，支持顺序多轮、cancel、close、Ping，EOF 有序关闭。run/continue 保持 one-shot；record_write_failed 不终止健康会话。live 是协议驱动入口，尚无交互式审批产品界面。 | `agentdeck-cli/src/commands.rs`、`agentdeck-cli/src/client.rs`、`agentdeck-cli/tests/session_live.rs` |
-| product integration | GPUI desktop → daemon | 部分 | bundle 自带 `agentdeckd`；桌面每台机器维持一个常驻 daemon 连接（远端经 SSH stdio），按 requestId 多路复用 JSONL，用 `AgentList` + `History(List/Read)` 驱动侧栏与会话记录，阻塞 IPC 走 background executor，selfcheck 不连 daemon。读取失败支持自动与手动重试，每来源按 50 条扩展，最多 2,000 条。2026-09-23 的 alpha.16 实窗已验收 Codex 正文及 50 → 100 条加载更多，Claude Code 返回 49 条。2026-10-20 起可续聊已有会话：`AgentCapabilities` 缓存完整 typed 能力，`SessionRouter` 构造受支持的默认选项，会话握手后按 `SessionCapabilities` 控制续聊与审批；生命周期命令只写不等回复，断线仅向该连接的 sessionId 推 `daemon-disconnected`。CC 续聊、流式与审批条已有实窗截图证据，审批与问答点击已通过 fake daemon 实窗验证，真实 vendor 桌面点击仍待验收。新建会话尚未接入；权限模式控制按会话能力路由，旧协议 daemon 保留历史但禁用交互。 | `agentdeck-desktop/src/daemon.rs`、`agentdeck-desktop/src/session_router.rs`、`agentdeck-desktop/src/shell.rs`、`script/build_and_run.sh` |
+| product integration | GPUI desktop → daemon | 部分 | bundle 自带 `agentdeckd`；桌面每台机器维持一个常驻 daemon 连接（远端经 SSH stdio），按 requestId 多路复用 JSONL，用 `AgentList` + `History(List/Read)` 驱动侧栏与会话记录，阻塞 IPC 走 background executor，selfcheck 不连 daemon。读取失败支持自动与手动重试，每来源按 50 条扩展，最多 2,000 条。2026-09-23 的 alpha.16 实窗已验收 Codex 正文及 50 → 100 条加载更多，Claude Code 返回 49 条。2026-10-20 起可续聊已有会话：`AgentCapabilities` 缓存完整 typed 能力，`SessionRouter` 构造受支持的默认选项，会话握手后按 `SessionCapabilities` 控制续聊与审批；生命周期命令只写不等回复，断线仅向该连接的 sessionId 推 `daemon-disconnected`。CC 续聊、流式与审批条已有实窗截图证据，审批与问答点击已通过 fake daemon 实窗验证，真实 vendor 桌面点击仍待验收。主页 agent 卡片“＋”可新建会话（不带 resumeThreadId 的 SessionStart，见 `plans/2026-10-20-cc-interactive-session-design.md` 的“P4 桌面新建会话”）；权限模式控制按会话能力路由，旧协议 daemon 保留历史但禁用交互。 | `agentdeck-desktop/src/daemon.rs`、`agentdeck-desktop/src/session_router.rs`、`agentdeck-desktop/src/shell.rs`、`script/build_and_run.sh` |
 
 ## 当前验收边界
 
@@ -107,7 +109,7 @@ README、架构、诊断和计划文档用于解释目标与不变量；当文�
 - 验收回执目录：`/tmp/agentdeck-m0-real-launcher-efmchgel/`；record 与 diagnostics：`/var/folders/zy/fn4lmxbx1cd5flcp81mk2xx80000gn/T/agentdeck-codex-live-e2e-9179-1789958234236367000/`。其余 7 项 Codex E2E 中，agent list、capabilities、Ping、selfcheck、one-shot run、continue 通过，history list 首轮在 30 秒总 deadline 超时。
 - history list 同条件复验返回 500 条并通过（27.57 秒）；独立官方探测确认 500 条分五页，总耗时 25.64 秒，接近 28 秒工作截止时间。8 项均有单项通过回执，但首轮套件不是全绿，历史查询时延风险未修复；真实 failed turn 仍未验收。
 - Codex 交互审批、history 管理语义和远程能力仍在 M0 外。Claude Code lifecycle、partial streaming 和审批已于 2026-10-20 在 daemon 侧落地并接入桌面续聊，见 `plans/2026-10-20-cc-interactive-session-design.md`。
-- GPUI desktop 可续聊侧栏已有会话，不能新建会话；后端验证通过不等于桌面产品闭环完成。
+- GPUI desktop 可新建会话并续聊侧栏已有会话；后端验证通过不等于桌面产品闭环完成。
 
 ## 证据与验证边界
 

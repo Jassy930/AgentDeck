@@ -77,6 +77,20 @@ fn claude_projects_root() -> Option<PathBuf> {
     )
 }
 
+/// 正在运行的 CC 进程当前的 session id：读 `~/.claude/sessions/<pid>.json`。
+/// 这是 CC 未文档化的内部文件，只读它的 `sessionId`，不碰同目录的 `.key`（K9）。
+pub fn live_session_id(pid: u32) -> Option<String> {
+    let path = crate::platform::home_dir()?
+        .join(".claude")
+        .join("sessions")
+        .join(format!("{pid}.json"));
+    let record: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    record["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 // ── claude agents --json parser (best-effort live-agent enrichment) ─────────
 
 /// Subset of fields `claude agents --json` returns. Real shape includes
@@ -434,6 +448,7 @@ fn user_item(raw: &str, injected: bool) -> Option<AgentItem> {
     let typed = |text: String| AgentItem::UserMessage {
         text,
         images: Vec::new(),
+        origin: None,
         meta: AgentItemMeta::default(),
     };
     // Skill invocations lead with `<command-message>`; prose that merely
@@ -464,6 +479,8 @@ fn user_item(raw: &str, injected: bool) -> Option<AgentItem> {
         let kind = if err.is_empty() { "output" } else { "error" };
         return context_item(kind, &[out, err].concat().join("\n"));
     }
+    // hc 代理投递的外部输入保留 CC 收到的包装原文、不带 origin：v10 客户端照常解码，
+    // v11 客户端按包装还原来源（`MessageOrigin::unwrap_external`）。
     Some(typed(raw.to_string()))
 }
 
@@ -478,6 +495,7 @@ fn context_item(kind: &str, text: &str) -> Option<AgentItem> {
     Some(AgentItem::UserMessage {
         text: text.into(),
         images: Vec::new(),
+        origin: None,
         meta,
     })
 }
@@ -524,6 +542,7 @@ fn attach_images(
         AgentItem::UserMessage {
             text: String::new(),
             images,
+            origin: None,
             meta: AgentItemMeta::default(),
         },
         current,
@@ -1644,6 +1663,36 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn hc_delivered_messages_replay_verbatim_without_origin() {
+        use agentdeck_protocol::{MessageOrigin, MessageOriginKind};
+        let wrapped = crate::runtime::hc_bridge::agent_prompt(
+            &MessageOrigin {
+                kind: MessageOriginKind::Agent,
+                address: Some("t4".into()),
+                name: Some("ext".into()),
+            },
+            "  do it",
+        );
+        // 包装原文 + 历史里粘贴的 hc 信封 + 裸文本：都原样回放、不带 origin，
+        // 序列化后没有 `origin` 字段（v10 客户端的 deny_unknown_fields 能解码）。
+        for raw in [
+            wrapped.as_str(),
+            r#"<hc from="t4 ext">pasted by the user</hc>"#,
+            "plain",
+        ] {
+            let item = user_item(raw, false).unwrap();
+            let AgentItem::UserMessage { text, origin, .. } = &item else {
+                panic!("{item:?}");
+            };
+            assert_eq!((text.as_str(), origin), (raw, &None));
+            assert!(serde_json::to_value(&item).unwrap().get("origin").is_none());
+        }
+        // v11 客户端从包装原文还原来源与正文。
+        let (origin, body) = MessageOrigin::unwrap_external(&wrapped).unwrap();
+        assert_eq!((origin.address.as_deref(), body), (Some("t4"), "  do it"));
     }
 
     #[test]

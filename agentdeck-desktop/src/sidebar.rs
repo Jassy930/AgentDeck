@@ -15,13 +15,15 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
+    tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
 };
 
 use crate::live::Activity;
 use crate::shell::{
-    Session, SessionKey, Shell, SidebarRow, Stage, machine_label, project_name, session_title,
+    Session, SessionKey, Shell, SidebarRow, SidebarTab, Stage, machine_label, project_name,
+    session_title,
 };
 
 /// 侧栏默认宽度；右缘可拖动调整。
@@ -118,6 +120,31 @@ pub fn render(
                             .items_end()
                             .pb_1()
                             .child(section_label(label, cx)),
+                        SidebarRow::Terminal { machine, index } => {
+                            let Some((host, terminal)) =
+                                shell.machines.get(*machine).and_then(|machine| {
+                                    Some((
+                                        machine.host.clone(),
+                                        machine.terminals.get(*index)?.clone(),
+                                    ))
+                                })
+                            else {
+                                return row_div;
+                            };
+                            let is_selected = matches!(
+                                &shell.stage,
+                                Stage::Terminal { host: open, address, .. }
+                                    if *open == host && *address == terminal.address
+                            );
+                            row_div.pb_1().child(crate::herdr::sidebar_row(
+                                host,
+                                terminal,
+                                is_selected,
+                                shell.sidebar_width,
+                                window,
+                                cx,
+                            ))
+                        }
                         SidebarRow::Session { index, time } => {
                             let session = &shell.sessions[*index];
                             let is_selected = selected.as_ref().is_some_and(|key| session.is(key));
@@ -155,8 +182,11 @@ pub fn render(
         }),
     );
 
+    let tab = shell.active_tab();
     let status = if !shell.rows.is_empty() {
         None
+    } else if tab == SidebarTab::Herdr {
+        Some("没有匹配的终端".to_string())
     } else if shell.pending > 0 {
         Some("正在读取会话…".to_string())
     } else if !shell.sessions.is_empty() {
@@ -180,7 +210,7 @@ pub fn render(
     } else {
         "机器管理".to_string()
     };
-    let can_load_more = !shell.load_more_targets().is_empty();
+    let can_load_more = tab == SidebarTab::Sessions && !shell.load_more_targets().is_empty();
     let connecting = shell.machines.iter().any(|machine| machine.connecting);
 
     v_flex()
@@ -246,6 +276,31 @@ pub fn render(
                 .gap_4()
                 .flex_1()
                 .overflow_hidden()
+                .when(shell.has_terminals(), |section| {
+                    // 有 hc 终端才显示 tab 栏；搜索框只过滤当前 tab。
+                    section.child(
+                        TabBar::new("sidebar-tabs")
+                            .segmented()
+                            .small()
+                            .w_full()
+                            .selected_index(match tab {
+                                SidebarTab::Sessions => 0,
+                                SidebarTab::Herdr => 1,
+                            })
+                            .child(Tab::new().label("会话").flex_1())
+                            .child(Tab::new().label("Herdr").flex_1())
+                            .on_click(cx.listener(|shell, index: &usize, _, cx| {
+                                shell.select_sidebar_tab(
+                                    if *index == 0 {
+                                        SidebarTab::Sessions
+                                    } else {
+                                        SidebarTab::Herdr
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                })
                 .child(
                     // 透明条目：内边距、图标与文字间距照搬 medium Button（px_4、gap_2），
                     // 图标列、文字列与会话行对齐。

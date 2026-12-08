@@ -12,7 +12,22 @@
 重生成快照；仅清除不属于本地 IPC 的聚合根不改变版本。`cargo test` 的 drift 测试
 会在类型与快照脱节时失败。
 
-当前为 v7。新增 `ClientCommand::AgentInstall { agentKind }`，由 adapter 提供官方安装命令；
+当前为 v11。`AgentItem::UserMessage` 增加可缺省的 `origin: MessageOrigin`（`kind` 为 `agent` / `notice` / `external`，
+可带 `address` / `name`）：标记不是本客户端输入、而是从会话外投递进来的用户轮（hc 代理，见
+`docs/plans/2026-12-07-hc-proxy-phase1-design.md`）。缺省即本地输入且不写出，v10 形状不变；旧客户端的
+`AgentItem` 拒绝未知字段：旧桌面遇到带 `origin` 的事件行会跳过，v10 CLI 则会以退出码 3 退出，所以交互仍要求协议一致。Swift mirror 同步。
+`origin` 只出现在实时流。历史回放从不带它：送给 agent 的正文是 `<agentdeck-external-input id=… kind=… from=… name=…>`
+包装（首尾同一随机 `id`，第 2 行是给模型的提示），历史里保留这段原文，v10 客户端照常解码；v11 客户端只在读历史时用
+`MessageOrigin::unwrap_external` 还原来源与正文，实时流里的本地输入一律原样显示（格式是 wire 契约，见设计文档“评审修复”）。
+用户逐字粘贴的完整包装在历史里与真实投递无法区分，读历史时同样会显示为外部输入。
+
+v10 新增只读的 `ClientCommand::TerminalList` 与 `ClientCommand::TerminalRead { terminal }`：
+admin 回复分别为 `{"reply":"terminalList","terminals":[TerminalInfo…]}`（终端宿主出错时另带 `error`、列表为空）
+和 `{"reply":"terminalRead","terminal":"t5","text":"…"}`（失败带 `error`，回显 `terminal` 供并发配对）。
+`TerminalInfo` 纳入生成快照，字段全部中立；`app` / `state` / `kind` 是程序自报的原词。旧 daemon 收到这两条命令
+只会回 parse-error 事件，客户端必须先确认协议为 v10。Swift mirror 同步两条命令编解码。
+
+v7 新增 `ClientCommand::AgentInstall { agentKind }`，由 adapter 提供官方安装命令；
 admin 回复以 `reply: "agentInstall"` 和 `agentKind` 标识目标，成功携带 `output`，失败携带 `error`。
 v6 增加 `ClientCommand::AgentUpdate { agentKind }`，admin 回复以
 `reply: "agentUpdate"` 和 `agentKind` 标识目标，成功携带 `output`，失败携带 `error`。

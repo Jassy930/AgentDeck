@@ -29,6 +29,7 @@ use agentdeckd::claude_code::ClaudeCodeAdapter;
 use agentdeckd::codex::CodexAdapter;
 use agentdeckd::diag;
 use agentdeckd::record;
+use agentdeckd::runtime::hc_bridge::HcBridge;
 use agentdeckd::runtime::{AgentRouter, RuntimeHub};
 
 #[derive(Debug, Default)]
@@ -101,6 +102,7 @@ fn print_help() {
         "agentdeckd — AgentDeck daemon (v4 protocol).\n\
          \n\
          Usage: agentdeckd [OPTIONS]\n\
+                agentdeckd bridge --session <id> --socket <path> --ticket-file <path>   (hc proxy terminal; internal)\n\
          \n\
          Options:\n\
            --profile <stable|dev>    Pick Application Support directory variant.\n\
@@ -236,7 +238,9 @@ fn run_main_loop() -> std::io::Result<()> {
         // alongside Codex. Both kinds route through the same hub and
         // cross-agent History List merges results from both.
         router.register(Arc::new(ClaudeCodeAdapter::new()));
-        let hub = RuntimeHub::new(Arc::new(router));
+        let router = Arc::new(router);
+        let bridge = HcBridge::start(Arc::clone(&router));
+        let hub = RuntimeHub::new(router).with_hc_bridge(bridge);
         let res = hub.run(tokio::io::stdin(), tokio::io::stdout()).await;
         diag::log(
             "daemon_stop",
@@ -246,8 +250,44 @@ fn run_main_loop() -> std::io::Result<()> {
     })
 }
 
+/// `agentdeckd bridge --session <id> --socket <path> --ticket-file <path>`：在 hc 代理终端里运行，见
+/// `runtime::hc_bridge`。
+fn run_bridge(args: &[String]) -> ExitCode {
+    let (mut session, mut socket, mut ticket) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--session" => session = it.next(),
+            "--socket" => socket = it.next(),
+            "--ticket-file" => ticket = it.next(),
+            _ => {}
+        }
+    }
+    let (Some(session), Some(socket)) = (session, socket) else {
+        eprintln!("agentdeckd bridge: 需要 --session <id> --socket <path>");
+        return ExitCode::from(2);
+    };
+    #[cfg(unix)]
+    {
+        agentdeckd::runtime::hc_bridge::run_bridge(
+            session,
+            std::path::Path::new(socket),
+            ticket.map(std::path::Path::new),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (session, socket, ticket);
+        eprintln!("agentdeckd bridge: 当前平台不支持");
+        ExitCode::from(2)
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("bridge") {
+        return run_bridge(&argv[2..]);
+    }
     let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
