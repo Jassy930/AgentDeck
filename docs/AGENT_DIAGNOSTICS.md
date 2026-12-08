@@ -121,7 +121,7 @@ daemon 会持续 drain Codex app-server 子进程 stderr，避免管道回压卡
 
 `initialize` 成功仍可能在 `thread/start` 因用户配置类型不兼容而返回 `codex-protocol-error`；2026-09-21 的 0.145.0 验收曾遇到 `features.context_management` 的 table/bool 冲突，仅用进程级 `-c features.context_management=false` 覆盖完成真实验收，未修改全局配置。当前 0.155.0-alpha.16 尚未重跑 lifecycle E2E，详见 [当前验收边界](AGENTDECKD_STATUS.md#当前验收边界)。
 
-Claude Code 历史 archive / rename 子进程遵守同一 K9 边界：daemon 将其
+Claude Code 历史改名子进程遵守同一 K9 边界：daemon 将其
 stdout / stderr 直接丢弃，非零退出只返回结构化 failure code、exit status 和
 `vendor stderr content withheld` 标记。完整历史请求超时或被取消时，daemon
 同时终止该命令的独立进程组（Windows 为所属 Job），禁止 CLI helper 在超时回复后继续产生晚到副作用。
@@ -245,9 +245,10 @@ Codex 当前 M0 固定 `approvalPolicy=never` 且不声明 `Approval`，不提�
 | `cc-spawn-failed` | `claude` CLI 进程 spawn 失败（权限或路径问题） | 检查 `PATH` 和 `claude` 可执行权限；确认 GUI 启动环境里 `node` 可找到 |
 | `cc-history-not-found` | 指定 session_id 在 `~/.claude/projects/` 下找不到对应 `.jsonl` | 确认 session_id 正确；历史可能已被 `claude rm` 彻底删除 |
 | `cc-history-parse-failed` | 读取 CC `.jsonl` 历史文件时解析失败 | 检查 `~/.claude/projects/<encoded_cwd>/<id>.jsonl` 文件格式；可能是 CC 版本升级导致格式变更 |
-| `cc-archive-not-supported` | 对普通 CC session 调用 `claude rm`（仅 background-agent 支持） | 普通 session 不支持 archive；历史会保留在原路径，可用 `--resume` 继续 |
-| `cc-archive-failed` | `claude rm` 执行失败（非 0 退出） | 按结构化 code 与 exit status 复现 `claude rm`；AgentDeck 不保留 vendor stderr 正文 |
-| `cc-rename-failed` | `claude --resume <id> --name <title>` 执行失败 | 确认 session_id 存在且 `claude` 版本支持 `--name` 参数；AgentDeck 不保留 vendor stderr 正文 |
+| `cc-archive-not-supported` | 普通 CC 会话不支持归档，CLI 退出码为 3 | 可通过原 threadId 继续读取历史 |
+| `cc-unarchive-not-supported` | 普通 CC 会话不支持取消归档，CLI 退出码为 3 | 可通过原 threadId 继续读取历史 |
+| `cc-session-not-found` | 改名找不到目标会话文件或原 cwd | 按 threadId 核对 CC 项目目录下的同名 JSONL 及其中的 cwd |
+| `cc-rename-status` | CC 原生改名命令非零退出 | 确认原 cwd 可访问，当前 CC 版本支持 `--resume <id> -n <title>` |
 | `cc-turn-failed` | CC 本轮 `result` 不是 success（非 AgentDeck 自己发起的中断） | 查看 message 中的 result subtype 与 errors；常见于 API 错误或达到 max turns |
 | `cc-process-exited` | 常驻 `claude` 子进程意外退出或关闭 stdout | message 附带退出状态和 stderr 尾部；按其复现，必要时重开会话 |
 | `cc-stdin-write-failed` | 向 `claude` stdin 写 user 行或 control 消息失败 | 子进程大概率已退出，见随后的 `cc-process-exited` |

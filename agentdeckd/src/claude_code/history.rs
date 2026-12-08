@@ -1,11 +1,5 @@
 //! Claude Code cross-agent history layer (N8 守护：CC 原生接口为事实唯一来源).
 //!
-//! Phase 4 Task 4B. **No AgentDeck-side metadata layer** — list /
-//! read / archive / rename all go through CC's native artefacts
-//! (`~/.claude/projects/<encoded_cwd>/*.jsonl`, `claude rm`,
-//! `claude --resume --name`). No `cc-meta/` directory exists; this
-//! file does not create one.
-//!
 //! ## Wire-shape findings vs spec § 5.6
 //!
 //! The spec assumed `claude agents --json` was the catalogue of "all
@@ -21,10 +15,7 @@
 //! separators preserved by the same substitution (so
 //! `/Users/jassy/foo` → `-Users-jassy-foo`).
 //!
-//! `claude rm <id>` is **background-agent-only**. For regular `--print`
-//! sessions there is no native "archive" command — we fall back to
-//! a structured error so the UI tells the user to delete the jsonl
-//! file manually (and so we don't silently lose state).
+//! 普通会话没有原生归档状态。adapter 收到归档或取消归档请求时直接返回错误。
 //!
 //! Rename: `claude --print --resume <id> -n <name>
 //! --output-format stream-json --input-format stream-json < /dev/null`
@@ -208,7 +199,6 @@ fn list_history_from_jsonl_root(
     struct HistoryListCandidate {
         path: PathBuf,
         thread_id: ThreadId,
-        cwd: PathBuf,
         last_active_ms: u64,
     }
 
@@ -231,10 +221,6 @@ fn list_history_from_jsonl_root(
         }
     };
     for dir in dirs {
-        let Some(dirname) = dir.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let cwd = decode_cwd(dirname);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(_) => continue,
@@ -257,7 +243,6 @@ fn list_history_from_jsonl_root(
             candidates.push(HistoryListCandidate {
                 path,
                 thread_id,
-                cwd: cwd.clone(),
                 last_active_ms,
             });
         }
@@ -289,20 +274,13 @@ fn list_history_from_jsonl_root(
                 continue;
             }
         }
-        // An encoded Windows directory cannot reconstruct a trustworthy absolute
-        // cwd. Leave old records without cwd empty rather than inventing a path.
-        let fallback_cwd = if cfg!(windows) {
-            PathBuf::new()
-        } else {
-            candidate.cwd
-        };
         items.push(HistoryListItem {
             thread_id: candidate.thread_id,
             agent_kind: AgentKind::ClaudeCode,
             title,
             // The directory name is lossy (`-` and `/` collide); the cwd CC
             // records on each line is exact.
-            cwd: recorded_cwd.unwrap_or(fallback_cwd),
+            cwd: recorded_cwd.unwrap_or_default(),
             last_active_ms: candidate.last_active_ms,
             archived: false,
         });
@@ -324,8 +302,16 @@ fn file_mtime_ms(p: &Path) -> u64 {
 /// artefact) or, failing that, the first user message excerpt — and the
 /// first `cwd` CC recorded for the session.
 fn scan_session(path: &Path) -> (Option<String>, Option<PathBuf>) {
+    // Older Unix records sometimes have only the encoded project directory.
+    // Windows directory keys cannot recover the drive and separators.
+    let fallback_cwd = || {
+        if cfg!(windows) {
+            return None;
+        }
+        Some(decode_cwd(path.parent()?.file_name()?.to_str()?))
+    };
     let Ok(content) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return (None, fallback_cwd());
     };
     let mut custom: Option<String> = None;
     let mut first_user: Option<String> = None;
@@ -398,7 +384,7 @@ fn scan_session(path: &Path) -> (Option<String>, Option<PathBuf>) {
             _ => {}
         }
     }
-    (custom.or(first_user), cwd)
+    (custom.or(first_user), cwd.or_else(fallback_cwd))
 }
 
 /// CC marks injected user lines (command caveats, skill bodies, image
@@ -1110,6 +1096,18 @@ unsafe extern "C" {
     fn cc_history_kill(pid: i32, sig: i32) -> i32;
 }
 
+/// The request carries a filename stem. Probe that filename in each project.
+fn find_session_file(projects: std::fs::ReadDir, thread_id: &ThreadId) -> Option<PathBuf> {
+    let name = format!("{}.jsonl", thread_id.0);
+    if Path::new(&name).file_name()? != name.as_str() {
+        return None;
+    }
+    projects
+        .flatten()
+        .map(|project| project.path().join(&name))
+        .find(|candidate| candidate.is_file())
+}
+
 /// Read a session's transcript. Looks up the jsonl file by scanning
 /// all project dirs for `<thread_id>.jsonl` (the cwd is encoded into
 /// the dir name and is not knowable up front for read requests).
@@ -1126,26 +1124,17 @@ pub async fn read_history(thread_id: &ThreadId) -> Result<HistoryReadResponse, P
             message: format!("read {}: {e}", root.display()),
             diagnostic_ref: None,
         })?;
-        for entry in rd.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let candidate = dir.join(format!("{}.jsonl", tid.0));
-            if candidate.is_file() {
-                let content = std::fs::read_to_string(&candidate).map_err(|e| ProtocolError {
-                    code: "cc-history-read".into(),
-                    message: format!("read {}: {e}", candidate.display()),
-                    diagnostic_ref: None,
-                })?;
-                return parse_session_jsonl(&content, tid.clone());
-            }
-        }
-        Err(ProtocolError {
+        let candidate = find_session_file(rd, &tid).ok_or_else(|| ProtocolError {
             code: "cc-history-not-found".into(),
             message: format!("session {} not found in ~/.claude/projects", tid.0),
             diagnostic_ref: None,
-        })
+        })?;
+        let content = std::fs::read_to_string(&candidate).map_err(|e| ProtocolError {
+            code: "cc-history-read".into(),
+            message: format!("read {}: {e}", candidate.display()),
+            diagnostic_ref: None,
+        })?;
+        parse_session_jsonl(&content, tid)
     })
     .await
     .map_err(|e| ProtocolError {
@@ -1155,36 +1144,27 @@ pub async fn read_history(thread_id: &ThreadId) -> Result<HistoryReadResponse, P
     })?
 }
 
-/// Archive a session. CC's `claude rm <id>` only handles background
-/// agents — for regular `--print` sessions there is no native archive,
-/// so we **invoke `claude rm` best-effort** and propagate its exit
-/// status as a structured error if it fails. The hub layer decides
-/// whether to fall back to a UI-side "hidden" flag (out of N8 scope —
-/// not allowed).
-pub async fn archive(thread_id: &ThreadId) -> Result<(), ProtocolError> {
-    // CC's `claude rm` looks up the session by ID within the current cwd.
-    // We must run it from the session's ORIGINAL cwd, discovered via list_history.
-    let cwd = find_session_cwd(thread_id).await?;
-    run_claude_in(&["rm", &thread_id.0], &cwd).await
-}
-
-/// Look up the original cwd for a session by scanning history. Returns
-/// error if not found.
 async fn find_session_cwd(thread_id: &ThreadId) -> Result<PathBuf, ProtocolError> {
-    let items = list_history(None, Some(agentdeck_protocol::MAX_HISTORY_LIST_LIMIT)).await?;
-    items
-        .into_iter()
-        .find(|i| i.thread_id == *thread_id)
-        .map(|i| i.cwd)
-        .filter(|cwd| !cwd.as_os_str().is_empty())
-        .ok_or_else(|| ProtocolError {
-            code: "cc-session-not-found".into(),
-            message: format!(
-                "session {} or its original cwd not found in history",
-                thread_id.0
-            ),
-            diagnostic_ref: None,
-        })
+    let tid = thread_id.clone();
+    tokio::task::spawn_blocking(move || {
+        claude_projects_root()
+            .and_then(|root| std::fs::read_dir(root).ok())
+            .and_then(|projects| find_session_file(projects, &tid))
+            .filter(|path| !is_memory_agent_session(path))
+            .and_then(|path| scan_session(&path).1)
+            .filter(|cwd| !cwd.as_os_str().is_empty())
+            .ok_or_else(|| ProtocolError {
+                code: "cc-session-not-found".into(),
+                message: format!("session {} or its original cwd not found in history", tid.0),
+                diagnostic_ref: None,
+            })
+    })
+    .await
+    .map_err(|e| ProtocolError {
+        code: "cc-history-task-join".into(),
+        message: format!("session cwd lookup failed: {e}"),
+        diagnostic_ref: None,
+    })?
 }
 
 /// Rename a session via `claude --print --resume <id> -n <name>
@@ -1193,10 +1173,6 @@ async fn find_session_cwd(thread_id: &ThreadId) -> Result<PathBuf, ProtocolError
 /// writes `{"type":"custom-title","customTitle":"<name>"}` to the
 /// jsonl tail. Subsequent `list_history` scans pick the title up.
 pub async fn rename(thread_id: &ThreadId, title: &str) -> Result<(), ProtocolError> {
-    // CC `--resume` looks up the session by ID within the current cwd. We
-    // must run rename from the session's original cwd, discovered via
-    // list_history. Without this the CC binary reports
-    // "No conversation found with session ID: <id>".
     let session_cwd = find_session_cwd(thread_id).await?;
     let mut command = Command::new(crate::platform::executable("claude"));
     command
@@ -1220,26 +1196,6 @@ pub async fn rename(thread_id: &ThreadId, title: &str) -> Result<(), ProtocolErr
             spawn: "cc-rename-spawn",
             wait: "cc-rename-wait",
             status: "cc-rename-status",
-        },
-    )
-    .await
-}
-
-/// Generic wrapper for fire-and-forget `claude <args>` invocations used by
-/// archive. Vendor output is discarded at the process boundary.
-async fn run_claude_in(args: &[&str], cwd: &std::path::Path) -> Result<(), ProtocolError> {
-    let mut command = Command::new(crate::platform::executable("claude"));
-    command.current_dir(cwd);
-    for a in args {
-        command.arg(a);
-    }
-    run_vendor_command(
-        command,
-        "claude history mutation",
-        VendorCommandFailureCodes {
-            spawn: "cc-archive-spawn",
-            wait: "cc-archive-wait",
-            status: "cc-archive-status",
         },
     )
     .await

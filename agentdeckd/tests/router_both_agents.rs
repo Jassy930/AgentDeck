@@ -250,19 +250,16 @@ async fn router_codex_read_returns_real_history_when_available() {
     assert_eq!(detail.agent_kind, AgentKind::Codex);
 }
 
-/// CC-specific Unarchive is a NO-OP per the Task 4C design (CC's
-/// `claude rm` is soft; `--resume` always finds it back). Must return
-/// `Ack`, never an error.
 #[tokio::test]
-async fn router_cc_unarchive_is_noop_ack() {
+async fn router_cc_unarchive_returns_unsupported() {
     let r = router_with_both();
     let req = HistoryRequest::Unarchive {
         request_id: None,
         thread_id: ThreadId("anything".into()),
         agent_kind: AgentKind::ClaudeCode,
     };
-    let result = r.handle_history(req).await.expect("cc unarchive must Ack");
-    assert!(matches!(result.response, HistoryResponse::Ack));
+    let error = r.handle_history(req).await.unwrap_err();
+    assert_eq!(error.code, "cc-unarchive-not-supported");
 }
 
 /// Requesting an unregistered agent kind through the router yields a

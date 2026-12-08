@@ -18,8 +18,7 @@
 //!   - `capabilities.rs` — real `claude --version` probe + typed
 //!     `SessionCapabilities` builder (N5 对称约束).
 //!   - `auth.rs` — `claude auth status` probe → tri+1 `AuthState`.
-//!   - `history.rs` — `.jsonl` enumeration + read + native rename /
-//!     archive (no `cc-meta/` layer; N8 守护).
+//!   - `history.rs` — 原生 JSONL 历史列表、读取与改名。
 
 pub mod adapter;
 pub mod auth;

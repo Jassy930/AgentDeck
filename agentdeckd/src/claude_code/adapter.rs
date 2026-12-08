@@ -552,12 +552,6 @@ impl Agent for ClaudeCodeAdapter {
         }
     }
 
-    /// Task 4C — Phase 4 finalization: wire CC's history layer onto
-    /// the trait. Delegates to the free functions in
-    /// `crate::claude_code::history` (added in Task 4B). `Unarchive`
-    /// is a no-op for CC because `claude rm` is soft and
-    /// `claude --resume <id>` keeps working regardless of archived
-    /// state (spec § 5.6).
     async fn handle_history(&self, request: HistoryRequest) -> Result<HistoryReply, ProtocolError> {
         use crate::claude_code::history;
         match request {
@@ -571,17 +565,16 @@ impl Agent for ClaudeCodeAdapter {
                 let resp = history::read_history(&thread_id).await?;
                 Ok(HistoryResponse::Read(resp).into())
             }
-            HistoryRequest::Archive { thread_id, .. } => {
-                history::archive(&thread_id).await?;
-                Ok(HistoryResponse::Ack.into())
-            }
-            HistoryRequest::Unarchive { .. } => {
-                // CC: `claude rm` is soft; --resume always finds the
-                // jsonl back. Unarchive is therefore a guaranteed
-                // no-op — return Ack so the UI can fold the action
-                // away without surfacing an error.
-                Ok(HistoryResponse::Ack.into())
-            }
+            HistoryRequest::Archive { .. } => Err(ProtocolError {
+                code: "cc-archive-not-supported".into(),
+                message: "Claude Code does not support archiving ordinary sessions".into(),
+                diagnostic_ref: None,
+            }),
+            HistoryRequest::Unarchive { .. } => Err(ProtocolError {
+                code: "cc-unarchive-not-supported".into(),
+                message: "Claude Code does not support unarchiving ordinary sessions".into(),
+                diagnostic_ref: None,
+            }),
             HistoryRequest::Rename {
                 thread_id, title, ..
             } => {

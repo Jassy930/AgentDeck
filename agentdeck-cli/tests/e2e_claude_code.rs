@@ -5,8 +5,7 @@
 //!   AGENTDECK_DAEMON_BIN="$PWD/target/debug/agentdeckd" AGENTDECK_E2E=1 \
 //!     cargo test -p agentdeck-cli --test e2e_claude_code
 //!
-//! All tests double-gated: skip cleanly when `AGENTDECK_E2E` is unset OR
-//! when the `claude` binary is absent.
+//! The rename readback requires CC when explicitly enabled.
 
 mod support;
 
@@ -139,12 +138,11 @@ fn e2e_cc_agent_capabilities_has_permission_mode() {
 // ── Session run / continue ─────────────────────────────────────────────────────
 
 /// Run a CC session and return `(thread_id, all_event_values)`.
-fn run_cc_session(prompt: &str) -> (String, Vec<serde_json::Value>) {
-    let cwd = std::env::current_dir()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
+fn run_cc_session(
+    cwd: &std::path::Path,
+    prompt: &str,
+    permission: &str,
+) -> (String, Vec<serde_json::Value>) {
     let output = run_cli(
         &[
             "session",
@@ -152,11 +150,11 @@ fn run_cc_session(prompt: &str) -> (String, Vec<serde_json::Value>) {
             "--agent",
             "claude-code",
             "--cwd",
-            &cwd,
+            cwd.to_str().unwrap(),
             "--prompt",
             prompt,
             "--permission",
-            "bypass-permissions",
+            permission,
             "--model",
             "claude-haiku-4-5",
         ],
@@ -239,7 +237,11 @@ fn e2e_cc_session_run_to_completion() {
         return;
     }
 
-    let (thread_id, events) = run_cc_session("say hi briefly");
+    let (thread_id, events) = run_cc_session(
+        &std::env::current_dir().unwrap(),
+        "say hi briefly",
+        "bypass-permissions",
+    );
 
     // sessionStarted agentKind must be claude_code
     let started = events
@@ -273,7 +275,11 @@ fn e2e_cc_session_continue_to_completion() {
     }
 
     // First run to get a thread_id
-    let (thread_id, _) = run_cc_session("say hi briefly");
+    let (thread_id, _) = run_cc_session(
+        &std::env::current_dir().unwrap(),
+        "say hi briefly",
+        "bypass-permissions",
+    );
     eprintln!("captured CC thread_id={thread_id} for continue test");
 
     // C3 fix: session continue now requires --cwd so CC `--resume`
@@ -357,67 +363,68 @@ fn e2e_cc_history_list_returns_items() {
 }
 
 #[test]
-fn e2e_cc_history_archive_then_rename() {
+fn e2e_cc_history_rename_readback() {
     if !real_e2e_enabled() {
         eprintln!("SKIP: set AGENTDECK_E2E=1");
         return;
     }
-    if !claude_available() {
-        eprintln!("SKIP: claude not in PATH");
-        return;
-    }
 
-    // Run a session so we have a fresh thread to archive/rename
-    let (thread_id, _) = run_cc_session("say hi briefly");
-    eprintln!("using thread_id={thread_id} for archive+rename test");
+    #[cfg(unix)]
+    let tmp = std::path::PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let tmp = std::env::temp_dir();
+    let project = tempfile::Builder::new()
+        .prefix("agentdeck-cc-rename-")
+        .tempdir_in(tmp)
+        .unwrap();
+    // macOS stores /tmp sessions under the canonical /private/tmp project key.
+    let cwd = project.path().canonicalize().unwrap();
+    eprintln!("CC rename cwd={}", cwd.display());
+    let (thread_id, events) = run_cc_session(&cwd, "Reply OK. Do not use tools.", "default");
+    let version = events
+        .iter()
+        .find(|event| event["type"] == "sessionCapabilities")
+        .and_then(|event| event["capabilities"]["agentVersion"].as_str())
+        .expect("session must report the CC version");
+    eprintln!("CC version={version}, threadId={thread_id}");
 
-    // Archive it — CC maps this to `claude rm`.
-    // `claude rm` only works for background-agent sessions; for regular interactive sessions
-    // it returns "No job matching <id>" with exit 1. Both outcomes (success and this
-    // specific error) are acceptable per spec § 4.9 / Task 4B findings.
-    let archive_out = run_cli(
-        &["history", "archive", &thread_id, "--agent", "claude-code"],
-        HISTORY_TIMEOUT,
-    );
-    if !archive_out.status.success() {
-        let stderr = String::from_utf8_lossy(&archive_out.stderr);
-        let stdout = String::from_utf8_lossy(&archive_out.stdout);
-        // Accept any non-zero exit: cc-archive-status, "No job matching", protocol error etc.
-        // The adapter correctly surfaces the claude rm error — that is the contract.
-        eprintln!(
-            "CC archive returned non-fatal error (expected for regular sessions)\
-             \nstdout: {stdout}\nstderr: {stderr}"
-        );
-    } else {
-        eprintln!("CC archive OK for thread_id={thread_id}");
-    }
-
-    // Rename it — should always succeed (CC supports --name on resume)
-    let rename_out = run_cli(
+    let title = format!("AgentDeck rename {thread_id}");
+    let renamed = run_cli(
         &[
             "history",
             "rename",
             &thread_id,
-            "renamed-by-e2e",
+            &title,
             "--agent",
             "claude-code",
         ],
         HISTORY_TIMEOUT,
     );
-    assert!(
-        rename_out.status.success(),
-        "history rename failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&rename_out.stdout),
-        String::from_utf8_lossy(&rename_out.stderr)
+    assert!(renamed.status.success(), "{renamed:?}");
+    let ack: serde_json::Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(ack["kind"], "ack");
+
+    let listed = run_cli(
+        &[
+            "history",
+            "list",
+            "--agent",
+            "claude-code",
+            "--cwd-filter",
+            cwd.to_str().unwrap(),
+        ],
+        HISTORY_TIMEOUT,
     );
-    let rename_json: serde_json::Value =
-        serde_json::from_slice(&rename_out.stdout).expect("history rename must return valid JSON");
-    // Rename returns Ack — kind = "ack"
-    assert_eq!(
-        rename_json["kind"], "ack",
-        "rename response must have kind=ack; got: {rename_json}"
-    );
-    eprintln!("CC rename OK for thread_id={thread_id}");
+    assert!(listed.status.success(), "{listed:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let item = reply["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["threadId"] == thread_id)
+        .expect("fresh CLI history list must contain the created thread");
+    assert_eq!(item["title"], title);
+    eprintln!("CC history list read back title={title}");
 }
 
 // ── Preflight failure (cc-not-installed) ──────────────────────────────────────
